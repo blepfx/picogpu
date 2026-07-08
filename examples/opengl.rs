@@ -74,7 +74,7 @@ fn main() {
         };
 
         {
-            let caps = context.capabilities();
+            let caps = context.features();
             dbg!(caps);
         }
 

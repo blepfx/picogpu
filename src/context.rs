@@ -26,9 +26,9 @@ pub trait Context: Sized {
     /// A query object, used for asynchronous queries to the GPU (e.g. for profiling).
     type Query: Debug;
 
-    /// The capabilities of the GPU, used for determining what features are supported and the limits
+    /// The features of the GPU, used for determining what features are supported and the limits
     /// of various resources (max texture size, max buffer size, etc.)
-    fn capabilities(&self) -> Capabilities;
+    fn features(&self) -> Features;
 
     /// Creates a new buffer with the given layout, and returns a handle to it.
     ///
@@ -98,7 +98,7 @@ pub trait Context: Sized {
     /// finished, which could cause a stall if the buffer is still in use by the GPU.
     ///
     /// To read the data in an asynchronous manner, consider using a fence
-    /// ([`Context::insert_fence`]).
+    /// ([`Context::wait_fence`]).
     ///
     /// # Errors
     /// - [`Error::InvalidResource`] if the buffer does not belong to this context.
@@ -168,7 +168,7 @@ pub trait Context: Sized {
         src_bounds: TextureBounds,
     ) -> Result<(), Error>;
 
-    /// Begins a profiling section, which will measure the requested [`QueryData`]
+    /// Begins a profiling section, which will measure the requested [`QueryType`]
     /// until [`Context::end_query`] is called with the same query.
     ///
     /// # Errors
@@ -243,10 +243,10 @@ pub trait Context: Sized {
     fn present(&self) -> Result<Self::Fence, Error>;
 }
 
-/// The capabilities of the GPU, used for determining what features are supported and the limits of
+/// The features of the GPU, used for determining what features are supported and the limits of
 /// various resources (max texture size, max buffer size, etc.)
 #[derive(Debug, Clone, Copy)]
-pub struct Capabilities {
+pub struct Features {
     /// The shader format that is used by the backend
     pub shader_format: ShaderFormat,
 

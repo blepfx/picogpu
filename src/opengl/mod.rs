@@ -28,7 +28,7 @@ pub struct Context<'a>(Rc<RefCell<ContextInner<'a>>>);
 
 struct ContextInner<'a> {
     gl: glow::Context,
-    features: Features,
+    features: GlFeatures,
     surface: Box<dyn Surface + 'a>,
 
     last_pipeline: Option<glow::Program>,
@@ -180,7 +180,7 @@ impl<'a> Context<'a> {
             }
 
             let gl = glow::Context::from_loader_function_cstr(|f| surface.get_proc_address(f));
-            let Some(features) = Features::from_context(&gl) else {
+            let Some(features) = GlFeatures::from_context(&gl) else {
                 return Err(Error::Internal(format!("opengl version too old: {:?}", gl.version())));
             };
 
@@ -244,10 +244,22 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Run a closure with the OpenGL context made current, returning the result of the closure, or
+    /// an error if the context could not be made current.
     fn with_current<R>(&self, f: impl FnOnce(&mut ContextInner) -> Result<R, Error>) -> Result<R, Error> {
         let mut context = self.0.borrow_mut();
         context.surface.make_current()?;
         f(&mut context)
+    }
+
+    /// Check ownership of a resource, return an error if the resource does not belong to this
+    /// context.
+    fn check_ownership(&self, resource: &Context<'a>) -> Result<(), Error> {
+        if Rc::ptr_eq(&self.0, &resource.0) {
+            Ok(())
+        } else {
+            Err(Error::InvalidResource)
+        }
     }
 }
 
@@ -260,10 +272,10 @@ impl<'a> crate::Context for Context<'a> {
     type Query = Query<'a>;
 
     #[inline]
-    fn capabilities(&self) -> Capabilities {
+    fn features(&self) -> Features {
         let thread = self.0.borrow();
 
-        Capabilities {
+        Features {
             shader_format: thread.features.glsl_version(),
             texture_size: thread.features.max_texture_size,
             texture_bindings: thread.features.max_texture_image_units,
@@ -561,6 +573,9 @@ impl<'a> crate::Context for Context<'a> {
         src_offset: u64,
         size: u64,
     ) -> Result<(), Error> {
+        self.check_ownership(&dst_buffer.context)?;
+        self.check_ownership(&src_buffer.context)?;
+
         self.with_current(|thread| unsafe {
             let size: u32 = size.try_into().map_err(|_| Error::InvalidBounds)?;
             let offset: u32 = dst_offset.try_into().map_err(|_| Error::InvalidBounds)?;
@@ -605,6 +620,9 @@ impl<'a> crate::Context for Context<'a> {
         src_buffer: &Self::Buffer,
         src_offset: u64,
     ) -> Result<(), Error> {
+        self.check_ownership(&dst_texture.context)?;
+        self.check_ownership(&src_buffer.context)?;
+
         self.with_current(|thread| unsafe {
             let size = dst_bounds.width * dst_bounds.height * dst_texture.format.bytes_per_pixel();
             let offset: u32 = src_offset.try_into().map_err(|_| Error::InvalidBounds)?;
@@ -653,6 +671,9 @@ impl<'a> crate::Context for Context<'a> {
         src_attachment: FramebufferAttachment,
         src_bounds: TextureBounds,
     ) -> Result<(), Error> {
+        self.check_ownership(&dst_buffer.context)?;
+        self.check_ownership(&src_framebuffer.context)?;
+
         self.with_current(|thread| unsafe {
             let (format, gltype, pixel_size) = match src_attachment {
                 FramebufferAttachment::Stencil => {
@@ -719,6 +740,8 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn upload_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.check_ownership(&buffer.context)?;
+
         self.with_current(|thread| unsafe {
             let offset: u32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let size: u32 = data.len().try_into().map_err(|_| Error::InvalidBounds)?;
@@ -752,6 +775,8 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn download_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &mut [u8]) -> Result<(), Error> {
+        self.check_ownership(&buffer.context)?;
+
         self.with_current(|thread| unsafe {
             let offset: u32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let size: u32 = data.len().try_into().map_err(|_| Error::InvalidBounds)?;
@@ -815,6 +840,8 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn end_query(&self, query: &Self::Query) -> Result<(), Error> {
+        self.check_ownership(&query.context)?;
+
         self.with_current(|thread| unsafe {
             let QueryState::Begun(gl_query) = query.state.get() else {
                 return Err(Error::InvalidOperation);
@@ -833,6 +860,8 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn read_query(&self, query: &Self::Query) -> Result<Option<u64>, Error> {
+        self.check_ownership(&query.context)?;
+
         self.with_current(|thread| unsafe {
             match query.state.get() {
                 QueryState::Available(result) => Ok(Some(result)),
@@ -861,6 +890,8 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn wait_fence(&self, fence: &Self::Fence, timeout: Duration) -> Result<bool, Error> {
+        self.check_ownership(&fence.context)?;
+
         self.with_current(|thread| unsafe {
             let Some(fence) = fence.fence else {
                 return Err(Error::UnsupportedFeature);
@@ -884,6 +915,8 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn clear(&self, clear: ClearRequest<Self>) -> Result<(), Error> {
+        self.check_ownership(&clear.target.context)?;
+
         self.with_current(|thread| unsafe {
             if thread.last_framebuffer != Some(clear.target.framebuffer) {
                 thread.last_framebuffer = Some(clear.target.framebuffer);
@@ -940,6 +973,17 @@ impl<'a> crate::Context for Context<'a> {
     }
 
     fn draw(&self, draw: DrawRequest<Self>) -> Result<(), Error> {
+        self.check_ownership(&draw.target.context)?;
+        self.check_ownership(&draw.pipeline.context)?;
+
+        for binding in draw.bindings.iter() {
+            match binding {
+                BindingData::Buffer { buffer, .. } => self.check_ownership(&buffer.context)?,
+                BindingData::Texture { texture } => self.check_ownership(&texture.context)?,
+                BindingData::Framebuffer { framebuffer, .. } => self.check_ownership(&framebuffer.context)?,
+            }
+        }
+
         self.with_current(|thread| unsafe {
             if draw.vertices == 0 {
                 return Ok(());

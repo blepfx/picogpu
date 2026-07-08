@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_void};
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
-pub struct Features {
+pub struct GlFeatures {
     pub version: glow::Version,
     pub uniform_buffers: bool,
     pub storage_buffers: bool,
@@ -44,7 +44,7 @@ pub enum FramebufferStorage {
     Renderbuffer { renderbuffer: glow::Renderbuffer },
 }
 
-impl Features {
+impl GlFeatures {
     pub unsafe fn from_context(gl: &glow::Context) -> Option<Self> {
         unsafe {
             let version = gl.version();
@@ -84,7 +84,7 @@ impl Features {
                 return None;
             }
 
-            Some(Features {
+            Some(GlFeatures {
                 version: version.clone(),
                 uniform_buffers,
                 storage_buffers,
@@ -306,7 +306,7 @@ pub unsafe fn is_context_valid(loader: &mut dyn FnMut(&CStr) -> *const c_void) -
 
 pub unsafe fn prepare_pipeline_bindings(
     gl: &glow::Context,
-    features: &Features,
+    features: &GlFeatures,
     program: glow::Program,
     bindings: &[&str],
 ) -> Result<Vec<ProgramBinding>, Error> {
