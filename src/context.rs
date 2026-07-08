@@ -28,6 +28,7 @@ pub trait Context: Sized {
 
     /// The features of the GPU, used for determining what features are supported and the limits
     /// of various resources (max texture size, max buffer size, etc.)
+    #[must_use]
     fn features(&self) -> Features;
 
     /// Creates a new buffer with the given layout, and returns a handle to it.
@@ -411,6 +412,7 @@ mod buffer {
     impl BufferLayout {
         /// Creates a new buffer layout with the given role and capacity, and default usage flags
         /// (not readable, not writable).
+        #[must_use]
         pub fn new(role: BufferRole, capacity: u64) -> Self {
             Self {
                 role,
@@ -422,6 +424,7 @@ mod buffer {
 
         /// Sets the buffer to be downloadable, which means that it can be read back from the GPU
         /// with [`Context::download_buffer`].
+        #[must_use]
         pub fn with_can_download(mut self) -> Self {
             self.can_download = true;
             self
@@ -429,6 +432,7 @@ mod buffer {
 
         /// Sets the buffer to be uploadable, which means that it can be updated from the CPU with
         /// [`Context::upload_buffer`].
+        #[must_use]
         pub fn with_can_upload(mut self) -> Self {
             self.can_upload = true;
             self
@@ -532,6 +536,7 @@ mod texture {
 
     impl TextureFormat {
         /// Returns the number of bytes per pixel for this texture format.
+        #[must_use]
         pub const fn bytes_per_pixel(&self) -> u32 {
             match self {
                 TextureFormat::R8 => 1,
@@ -548,6 +553,7 @@ mod texture {
     impl TextureLayout {
         /// Creates a new texture layout with the given width, height, and format, and default
         /// sampling parameters (nearest filtering, border wrapping with transparent border color).
+        #[must_use]
         pub fn new(width: u32, height: u32, format: TextureFormat) -> Self {
             Self {
                 width,
@@ -562,6 +568,7 @@ mod texture {
         }
 
         /// Sets the filtering mode for the texture.
+        #[must_use]
         pub fn with_filter(mut self, filter_min: TextureFilter, filter_mag: TextureFilter) -> Self {
             self.filter_min = filter_min;
             self.filter_mag = filter_mag;
@@ -569,6 +576,7 @@ mod texture {
         }
 
         /// Sets the wrapping mode for the texture.
+        #[must_use]
         pub fn with_wrap(mut self, wrap_x: TextureWrap, wrap_y: TextureWrap) -> Self {
             self.wrap_x = wrap_x;
             self.wrap_y = wrap_y;
@@ -577,6 +585,7 @@ mod texture {
 
         /// Sets the border color for the texture, used when the wrapping mode is set to
         /// [`TextureWrap::Border`].
+        #[must_use]
         pub fn with_border(mut self, wrap_border: TextureBorder) -> Self {
             self.wrap_border = wrap_border;
             self
@@ -1013,6 +1022,7 @@ mod pipeline {
 
     impl<'a> PipelineLayout<'a> {
         /// Creates a new pipeline layout.
+        #[must_use]
         pub fn new(shader: Shader<'a>) -> Self {
             Self {
                 shader,
@@ -1029,12 +1039,14 @@ mod pipeline {
         }
 
         /// Sets the color output formats for this pipeline.
+        #[must_use]
         pub fn with_color_outputs(mut self, color_outputs: &'a [TextureFormat]) -> Self {
             self.color_outputs = color_outputs;
             self
         }
 
         /// Sets the color blending mode for this pipeline. By default, no blending is performed.
+        #[must_use]
         pub fn with_color_blend(mut self, blend: BlendMode) -> Self {
             self.color_blend = blend;
             self
@@ -1042,6 +1054,7 @@ mod pipeline {
 
         /// Sets the depth test & write mask for this pipeline. By default, depth testing is
         /// disabled and depth writing is disabled as well.
+        #[must_use]
         pub fn with_depth(mut self, compare: CompareFn, write: bool) -> Self {
             self.depth_test = compare;
             self.depth_write = write;
@@ -1050,6 +1063,7 @@ mod pipeline {
 
         /// Sets the stencil test and operations for this pipeline. By default, stencil
         /// testing is disabled.
+        #[must_use]
         pub fn with_stencil(mut self, stencil_cw: StencilFace, stencil_ccw: StencilFace) -> Self {
             self.stencil_cw = stencil_cw;
             self.stencil_ccw = stencil_ccw;
@@ -1057,6 +1071,7 @@ mod pipeline {
         }
 
         /// Sets the culling for each face winding. By default, culling is disabled.
+        #[must_use]
         pub fn with_culling(mut self, cull_ccw: bool, cull_cw: bool) -> Self {
             self.cull_ccw = cull_ccw;
             self.cull_cw = cull_cw;
@@ -1065,6 +1080,7 @@ mod pipeline {
 
         /// Sets the primitives topology for this pipeline. The default topology is
         /// [`PrimitiveTopology::TriangleList`].
+        #[must_use]
         pub fn with_topology(mut self, topology: PrimitiveTopology) -> Self {
             self.topology = topology;
             self
@@ -1178,6 +1194,7 @@ mod draw {
 
     impl<'a, C: Context> ClearRequest<'a, C> {
         /// Creates a new clear request with the specified target framebuffer and clear parameters.
+        #[must_use]
         pub fn new(target: &'a C::Framebuffer) -> Self {
             Self {
                 target,
@@ -1189,24 +1206,28 @@ mod draw {
         }
 
         /// Sets the scissor rectangle for this clear request. Set to `None` by default.
+        #[must_use]
         pub fn with_scissor(mut self, scissor: TextureBounds) -> Self {
             self.scissor = Some(scissor);
             self
         }
 
         /// Sets the clear color for this clear request. Set to `None` by default.
+        #[must_use]
         pub fn with_color(mut self, color: [f32; 4]) -> Self {
             self.color = Some(color);
             self
         }
 
         /// Sets the clear depth for this clear request. Set to `None` by default.
+        #[must_use]
         pub fn with_depth(mut self, depth: f32) -> Self {
             self.depth = Some(depth);
             self
         }
 
         /// Sets the clear stencil value for this clear request. Set to `None` by default.
+        #[must_use]
         pub fn with_stencil(mut self, stencil: u8) -> Self {
             self.stencil = Some(stencil);
             self
@@ -1215,6 +1236,7 @@ mod draw {
 
     impl<'a, C: Context> DrawRequest<'a, C> {
         /// Creates a new draw request with the specified parameters.
+        #[must_use]
         pub fn new(target: &'a C::Framebuffer, pipeline: &'a C::Pipeline) -> Self {
             Self {
                 pipeline,
@@ -1232,24 +1254,28 @@ mod draw {
         }
 
         /// Sets the bindings for this draw request.
+        #[must_use]
         pub fn with_bindings(mut self, bindings: &'a [BindingData<'a, C>]) -> Self {
             self.bindings = bindings;
             self
         }
 
         /// Sets the viewport for this draw request.
+        #[must_use]
         pub fn with_viewport(mut self, viewport: TextureBounds) -> Self {
             self.viewport = viewport;
             self
         }
 
         /// Sets the scissor rectangle for this draw request. Set to `None` by default.
+        #[must_use]
         pub fn with_scissor(mut self, scissor: TextureBounds) -> Self {
             self.scissor = Some(scissor);
             self
         }
 
         /// Sets the number of vertices to dispatch for this draw request.
+        #[must_use]
         pub fn with_vertices(mut self, vertices: u32) -> Self {
             self.vertices = vertices;
             self
