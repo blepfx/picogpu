@@ -35,6 +35,7 @@ struct ContextInner<'a> {
     last_viewport: Option<TextureBounds>,
     last_scissor: Option<Option<TextureBounds>>,
     last_framebuffer: Option<Option<glow::Framebuffer>>,
+    last_texture: Vec<Option<glow::Texture>>,
 
     query_pool: Vec<glow::Query>,
     query_timestamp: bool,
@@ -193,6 +194,7 @@ impl<'a> Context<'a> {
                 last_viewport: None,
                 last_scissor: None,
                 last_framebuffer: None,
+                last_texture: Vec::new(),
 
                 query_pool: Vec::new(),
                 query_occlusion: false,
@@ -1094,6 +1096,15 @@ impl<'a> crate::Context for Context<'a> {
                             }
                         };
 
+                        if thread.last_texture.get(*index as usize) == Some(&Some(texture)) {
+                            continue;
+                        }
+
+                        if thread.last_texture.len() <= *index as usize {
+                            thread.last_texture.resize(*index as usize + 1, None);
+                        }
+
+                        thread.last_texture[*index as usize] = Some(texture);
                         thread.gl.active_texture(glow::TEXTURE0 + *index);
                         thread.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     }
