@@ -119,7 +119,7 @@ fn main() {
 
             context
                 .create_pipeline(
-                    PipelineLayout::new(shader.into())
+                    PipelineLayout::new(shader)
                         .with_color_outputs(&[TextureFormat::RGBA8])
                         .with_color_blend(BlendMode::ALPHA),
                 )

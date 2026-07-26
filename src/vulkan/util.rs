@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use crate::*;
 use ash::vk;
 
@@ -26,6 +28,14 @@ pub fn texture_wrap(wrap: TextureWrap) -> vk::SamplerAddressMode {
         TextureWrap::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,
         TextureWrap::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         TextureWrap::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+    }
+}
+
+pub fn texture_border(border: TextureBorder) -> vk::BorderColor {
+    match border {
+        TextureBorder::Transparent => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        TextureBorder::Black => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        TextureBorder::White => vk::BorderColor::FLOAT_OPAQUE_WHITE,
     }
 }
 

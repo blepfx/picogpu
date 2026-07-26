@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 glow = { git = "https://github.com/Quant1um/glow", optional = true }
-# ash = { version = "0.38", optional = true }
+ash = { version = "0.38", optional = true }
 # objc2 = { version = "0.6.2", optional = true }
 # objc2-metal = { version = "0.3.2", optional = true }
 

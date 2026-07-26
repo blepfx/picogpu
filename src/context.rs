@@ -653,6 +653,7 @@ mod framebuffer {
 
     impl DepthFormat {
         /// Returns the number of bytes per pixel for this texture format.
+        #[must_use]
         pub const fn bytes_per_pixel(&self) -> u32 {
             match self {
                 DepthFormat::D24 => 3,
@@ -663,6 +664,7 @@ mod framebuffer {
 
     impl StencilFormat {
         /// Returns the number of bytes per pixel for this texture format.
+        #[must_use]
         pub const fn bytes_per_pixel(&self) -> u32 {
             match self {
                 StencilFormat::S8 => 1,
@@ -690,7 +692,7 @@ mod shader {
         /// GLSL shader format of a specified GLSL version (120, 330, etc.)
         Glsl(u32),
 
-        /// GLSL ES shader format of a specified GLSL ES version (100, 300, etc.)
+        /// GLSL ES shader format of a specified GLSL version (100, 300, etc.)
         Gles(u32),
 
         /// SPIR-V shader format.
@@ -1023,9 +1025,9 @@ mod pipeline {
     impl<'a> PipelineLayout<'a> {
         /// Creates a new pipeline layout.
         #[must_use]
-        pub fn new(shader: Shader<'a>) -> Self {
+        pub fn new(shader: impl Into<Shader<'a>>) -> Self {
             Self {
-                shader,
+                shader: shader.into(),
                 color_outputs: &[],
                 color_blend: BlendMode::OVERWRITE,
                 depth_test: CompareFn::Always,

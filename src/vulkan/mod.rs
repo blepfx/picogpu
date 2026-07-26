@@ -25,7 +25,7 @@ struct ContextInner {
     query_pool: vk::QueryPool,
     fence_pool: Mutex<Vec<vk::Fence>>,
 
-    command_pool: Mutex<vk::CommandPool>,
+    command_pool: vk::CommandPool,
     command_buffer: Mutex<vk::CommandBuffer>,
 }
 
@@ -102,8 +102,8 @@ impl crate::Context for Context {
     type Fence = Fence;
     type Query = ();
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
+    fn features(&self) -> Features {
+        Features {
             shader_format: ShaderFormat::SpirV,
             ..todo!()
         }
