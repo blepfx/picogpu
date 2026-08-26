@@ -39,6 +39,15 @@ pub enum ProgramBinding {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct PushConstant {
+    pub start: u32,
+    pub end: u32,
+
+    pub location: glow::NativeUniformLocation,
+    pub upload: unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum FramebufferStorage {
     Texture { texture: glow::Texture },
     Renderbuffer { renderbuffer: glow::Renderbuffer },
@@ -383,6 +392,133 @@ pub unsafe fn prepare_pipeline_bindings(
             Ok(ProgramBinding::Unbound)
         })
         .collect()
+}
+
+pub unsafe fn prepare_push_constants(
+    gl: &glow::Context,
+    program: glow::Program,
+    uniforms: &[(u32, &str)],
+) -> Result<Vec<PushConstant>, Error> {
+    uniforms
+        .iter()
+        .filter_map(|(offset, name)| unsafe {
+            // if unbound, we just ignore it
+            let index = gl.get_uniform_indices(program, &[name]).first().copied().flatten()?;
+            let info = gl.get_active_uniform(program, index)?;
+            let location = gl.get_uniform_location(program, name)?;
+
+            let size = match info.utype {
+                glow::FLOAT | glow::INT | glow::UNSIGNED_INT => 4,
+                glow::FLOAT_VEC2 | glow::INT_VEC2 | glow::UNSIGNED_INT_VEC2 => 8,
+                glow::FLOAT_VEC3 | glow::INT_VEC3 | glow::UNSIGNED_INT_VEC3 => 12,
+                glow::FLOAT_VEC4 | glow::INT_VEC4 | glow::UNSIGNED_INT_VEC4 => 16,
+                glow::FLOAT_MAT2 => 16,
+                glow::FLOAT_MAT2x3 | glow::FLOAT_MAT3x2 => 24,
+                glow::FLOAT_MAT2x4 | glow::FLOAT_MAT4x2 => 32,
+                glow::FLOAT_MAT3 => 36,
+                glow::FLOAT_MAT3x4 | glow::FLOAT_MAT4x3 => 48,
+                glow::FLOAT_MAT4 => 64,
+                _ => return None,
+            };
+
+            Some(Ok(PushConstant {
+                start: *offset,
+                end: *offset + size,
+                upload: push_constant_upload_for(info.utype),
+                location,
+            }))
+        })
+        .collect()
+}
+
+fn push_constant_upload_for(utype: u32) -> unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]) {
+    #[inline(always)]
+    unsafe fn read_f32<const INDEX: usize>(data: &[u8]) -> f32 {
+        unsafe { f32::from_ne_bytes(data[4 * INDEX..4 * INDEX + 4].try_into().unwrap_unchecked()) }
+    }
+
+    #[inline(always)]
+    unsafe fn read_i32<const INDEX: usize>(data: &[u8]) -> i32 {
+        unsafe { i32::from_ne_bytes(data[4 * INDEX..4 * INDEX + 4].try_into().unwrap_unchecked()) }
+    }
+
+    #[inline(always)]
+    unsafe fn read_u32<const INDEX: usize>(data: &[u8]) -> u32 {
+        unsafe { u32::from_ne_bytes(data[4 * INDEX..4 * INDEX + 4].try_into().unwrap_unchecked()) }
+    }
+
+    match utype {
+        glow::FLOAT => |gl, location, data| unsafe {
+            gl.uniform_1_f32(Some(&location), read_f32::<0>(data));
+        },
+        glow::FLOAT_VEC2 => |gl, location, data| unsafe {
+            gl.uniform_2_f32(Some(&location), read_f32::<0>(data), read_f32::<1>(data));
+        },
+        glow::FLOAT_VEC3 => |gl, location, data| unsafe {
+            gl.uniform_3_f32(
+                Some(&location),
+                read_f32::<0>(data),
+                read_f32::<1>(data),
+                read_f32::<2>(data),
+            );
+        },
+        glow::FLOAT_VEC4 => |gl, location, data| unsafe {
+            gl.uniform_4_f32(
+                Some(&location),
+                read_f32::<0>(data),
+                read_f32::<1>(data),
+                read_f32::<2>(data),
+                read_f32::<3>(data),
+            );
+        },
+        glow::INT => |gl, location, data| unsafe {
+            gl.uniform_1_i32(Some(&location), read_i32::<0>(data));
+        },
+        glow::INT_VEC2 => |gl, location, data| unsafe {
+            gl.uniform_2_i32(Some(&location), read_i32::<0>(data), read_i32::<1>(data));
+        },
+        glow::INT_VEC3 => |gl, location, data| unsafe {
+            gl.uniform_3_i32(
+                Some(&location),
+                read_i32::<0>(data),
+                read_i32::<1>(data),
+                read_i32::<2>(data),
+            );
+        },
+        glow::INT_VEC4 => |gl, location, data| unsafe {
+            gl.uniform_4_i32(
+                Some(&location),
+                read_i32::<0>(data),
+                read_i32::<1>(data),
+                read_i32::<2>(data),
+                read_i32::<3>(data),
+            );
+        },
+        glow::UNSIGNED_INT => |gl, location, data| unsafe {
+            gl.uniform_1_u32(Some(&location), read_u32::<0>(data));
+        },
+        glow::UNSIGNED_INT_VEC2 => |gl, location, data| unsafe {
+            gl.uniform_2_u32(Some(&location), read_u32::<0>(data), read_u32::<1>(data));
+        },
+        glow::UNSIGNED_INT_VEC3 => |gl, location, data| unsafe {
+            gl.uniform_3_u32(
+                Some(&location),
+                read_u32::<0>(data),
+                read_u32::<1>(data),
+                read_u32::<2>(data),
+            );
+        },
+        glow::UNSIGNED_INT_VEC4 => |gl, location, data| unsafe {
+            gl.uniform_4_u32(
+                Some(&location),
+                read_u32::<0>(data),
+                read_u32::<1>(data),
+                read_u32::<2>(data),
+                read_u32::<3>(data),
+            );
+        },
+        _ => todo!("Implement matrix types"),
+    }
 }
 
 pub unsafe fn apply_pipeline(gl: &glow::Context, pipeline: &super::Pipeline) {

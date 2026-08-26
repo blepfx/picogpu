@@ -67,6 +67,7 @@ pub struct Pipeline<'a> {
 
     vertex_array: glow::VertexArray,
     bindings: Vec<ProgramBinding>,
+    push_constants: Vec<PushConstant>,
 
     color_blend: BlendMode,
     depth_test: CompareFn,
@@ -279,6 +280,7 @@ impl<'a> crate::Context for Context<'a> {
 
         Features {
             shader_format: thread.features.glsl_version(),
+            push_constants_size: u32::MAX,
             texture_size: thread.features.max_texture_size,
             texture_bindings: thread.features.max_texture_image_units,
             framebuffer_size: thread.features.max_framebuffer_size,
@@ -456,6 +458,7 @@ impl<'a> crate::Context for Context<'a> {
             thread.gl.detach_shader(*program, *fragment);
 
             let bindings = prepare_pipeline_bindings(&thread.gl, &thread.features, *program, shader.bindings)?;
+            let push_constants = prepare_push_constants(&thread.gl, *program, shader.uniforms)?;
 
             let vertex_array = DisposeOnDrop::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_vertex_array(obj)
@@ -466,6 +469,7 @@ impl<'a> crate::Context for Context<'a> {
                 program: program.take(),
                 vertex_array: vertex_array.take(),
                 bindings,
+                push_constants,
                 color_blend: layout.color_blend,
                 topology: layout.topology,
                 depth_test: layout.depth_test,
@@ -1109,6 +1113,15 @@ impl<'a> crate::Context for Context<'a> {
                         thread.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     }
                 }
+            }
+
+            for push in draw.pipeline.push_constants.iter() {
+                let data = match draw.push_constants.get(push.start as usize..push.end as usize) {
+                    Some(data) => data,
+                    None => return Err(Error::PushConstantMismatch),
+                };
+
+                (push.upload)(&thread.gl, push.location, data);
             }
 
             let topology = match draw.pipeline.topology {

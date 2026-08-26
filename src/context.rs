@@ -224,6 +224,8 @@ pub trait Context: Sized {
     /// # Errors
     /// - [`Error::InvalidResource`] if the framebuffer, pipeline, or any resources used in the
     ///   bindings do not belong to this context.
+    /// - [`Error::PushConstantMismatch`] if the size of push constants does not match the size
+    ///   declared in the pipeline.
     /// - [`Error::BindingMismatch`] if the provided bindings do not match the bindings declared
     ///   when the pipeline was created (e.g. wrong number of bindings, or wrong types of bindings).
     /// - [`Error::FramebufferInUse`] if the target framebuffer is also used as a binding resource
@@ -250,6 +252,9 @@ pub trait Context: Sized {
 pub struct Features {
     /// The shader format that is used by the backend
     pub shader_format: ShaderFormat,
+
+    /// Maximum supported size of push constants, in bytes.
+    pub push_constants_size: u32,
 
     /// Maximum supported width/height of a framebuffer
     pub framebuffer_size: u32,
@@ -314,6 +319,9 @@ pub enum Error {
     /// non-existing OpenGL context)
     InvalidContext,
 
+    /// The push constants provided do not match the pipeline description (either too small or too
+    /// large)
+    PushConstantMismatch,
     /// The binding provided does not match the pipeline description
     BindingMismatch(usize, &'static str),
     /// Attempt to draw to a framebuffer that is also used as a binding resource at the same time.
@@ -346,6 +354,9 @@ impl fmt::Display for Error {
             Error::InvalidBounds => write!(f, "invalid bounds for a resource update"),
             Error::InvalidResource => write!(f, "resource does not belong to this context"),
             Error::InvalidOperation => write!(f, "operation is not valid in the current state"),
+            Error::PushConstantMismatch => {
+                write!(f, "push constants do not match the pipeline")
+            }
             Error::BindingMismatch(i, msg) => {
                 write!(f, "binding does not match the pipeline (index {}): {}", i, msg)
             }
@@ -719,8 +730,14 @@ mod shader {
         /// The fragment shader source code.
         pub fragment: &'a str,
 
-        /// The names of the shader binding variable names, in order of their binding index.
+        /// The names of the shader binding variable names,
+        /// in order of their binding index
+        /// ([`DrawRequest::bindings`](crate::DrawRequest::bindings)).
         pub bindings: &'a [&'a str],
+
+        /// The names of each uniform variable and its offset into the
+        /// [`DrawRequest::push_constants`](crate::DrawRequest::push_constants) buffer.
+        pub uniforms: &'a [(u32, &'a str)],
     }
 
     /// The SPIR-V shader representation.   
@@ -1150,6 +1167,10 @@ mod draw {
         /// determined by the specificed pipeline layout and shader data.
         pub bindings: &'a [BindingData<'a, C>],
 
+        /// The push constants to use for this draw call. Push constants are a small amount of
+        /// data that can be passed to the shader without the need for a buffer binding.
+        pub push_constants: &'a [u8],
+
         /// The viewport to use for drawing. Determines the transformation from normalized device
         /// coordinates to screen coordinates.
         pub viewport: TextureBounds,
@@ -1244,6 +1265,7 @@ mod draw {
                 pipeline,
                 target,
                 bindings: &[],
+                push_constants: &[],
                 vertices: 0,
                 scissor: None,
                 viewport: TextureBounds {
@@ -1259,6 +1281,13 @@ mod draw {
         #[must_use]
         pub fn with_bindings(mut self, bindings: &'a [BindingData<'a, C>]) -> Self {
             self.bindings = bindings;
+            self
+        }
+
+        /// Sets the push constants for this draw request.
+        #[must_use]
+        pub fn with_push_constants(mut self, push_constants: &'a [u8]) -> Self {
+            self.push_constants = push_constants;
             self
         }
 

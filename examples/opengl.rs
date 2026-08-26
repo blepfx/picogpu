@@ -26,10 +26,6 @@ fn main() {
             println!("[{:?}] {}", kind, message);
         });
 
-        let buffer = context
-            .create_buffer(BufferLayout::new(BufferRole::Uniform, 32).with_can_upload())
-            .unwrap();
-
         let texture = {
             let texture = context
                 .create_texture(
@@ -102,10 +98,9 @@ fn main() {
                             #version 330
 
                             uniform sampler2D Texture;
-                            layout(std140) uniform Uniforms {
-                                vec4 color;
-                                vec2 offset;
-                            };
+                           
+                            uniform vec4 color;
+                            uniform vec2 offset;
 
                             out vec4 fragColor;
 
@@ -114,7 +109,9 @@ fn main() {
                                 fragColor = tex * color;
                             }
                         "#,
-                bindings: &["Uniforms", "Texture"],
+
+                bindings: &["Texture"],
+                uniforms: &[(0, "color"), (16, "offset")],
             };
 
             context
@@ -130,8 +127,6 @@ fn main() {
         let mut width = 200;
         let mut height = 200;
 
-        let mut current_query = None;
-
         Box::new(move |event| match event {
             picoview::Event::WindowResize { size } => {
                 width = size.width;
@@ -140,20 +135,6 @@ fn main() {
 
             picoview::Event::WindowFrame => {
                 frames += 1;
-
-                if let Some(query) = &current_query
-                    && let Some(result) = context.read_query(query).unwrap()
-                {
-                    println!(
-                        "Time elapsed: {:.2}ms",
-                        Duration::from_nanos(result).as_secs_f64() * 1000.0
-                    );
-                    current_query = None;
-                }
-
-                let query = current_query
-                    .is_none()
-                    .then(|| context.begin_query(QueryType::Elapsed).unwrap());
 
                 context
                     .clear(
@@ -164,19 +145,16 @@ fn main() {
                     .unwrap();
 
                 for i in 0..100 {
-                    {
-                        let x = 0.5 + 5.0 * (frames as f32 * 0.01 + i as f32 * 0.0001).cos();
-                        let y = 0.5 + 5.0 * (frames as f32 * 0.01 + i as f32 * 0.0001).sin();
+                    let x = 0.5 + 5.0 * (frames as f32 * 0.01 + i as f32 * 0.001).cos();
+                    let y = 0.5 + 5.0 * (frames as f32 * 0.01 + i as f32 * 0.001).sin();
 
-                        let mut data = [0; 24];
-                        data[0..4].copy_from_slice(&f32::to_ne_bytes(0.5));
-                        data[4..8].copy_from_slice(&f32::to_ne_bytes(0.2));
-                        data[8..12].copy_from_slice(&f32::to_ne_bytes(0.3));
-                        data[12..16].copy_from_slice(&f32::to_ne_bytes(0.01));
-                        data[16..20].copy_from_slice(&f32::to_ne_bytes(x));
-                        data[20..24].copy_from_slice(&f32::to_ne_bytes(y));
-                        context.upload_buffer(&buffer, 0, &data).unwrap();
-                    }
+                    let mut data = [0; 24];
+                    data[0..4].copy_from_slice(&f32::to_ne_bytes(0.5));
+                    data[4..8].copy_from_slice(&f32::to_ne_bytes(0.2));
+                    data[8..12].copy_from_slice(&f32::to_ne_bytes(0.3));
+                    data[12..16].copy_from_slice(&f32::to_ne_bytes(0.01));
+                    data[16..20].copy_from_slice(&f32::to_ne_bytes(x));
+                    data[20..24].copy_from_slice(&f32::to_ne_bytes(y));
 
                     context
                         .draw(
@@ -188,27 +166,15 @@ fn main() {
                                     width,
                                     height,
                                 })
-                                .with_bindings(&[
-                                    BindingData::Buffer {
-                                        buffer: &buffer,
-                                        offset: 0,
-                                        size: 32,
-                                    },
-                                    BindingData::Texture { texture: &texture },
-                                ]),
+                                .with_bindings(&[BindingData::Texture { texture: &texture }])
+                                .with_push_constants(&data),
                         )
                         .unwrap();
                 }
 
-                if let Some(query) = query {
-                    context.end_query(&query).unwrap();
-                    current_query = Some(query);
-                }
-
                 let fence = context.present().unwrap();
 
-                let is_signalled = context.wait_fence(&fence, Duration::ZERO).unwrap();
-                dbg!(is_signalled);
+                context.wait_fence(&fence, Duration::ZERO).unwrap();
             }
 
             picoview::Event::WindowClose => {
