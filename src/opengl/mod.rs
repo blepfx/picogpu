@@ -177,7 +177,7 @@ impl<'a> Context<'a> {
         unsafe {
             surface.make_current()?;
 
-            if !is_context_valid(&mut |f| surface.get_proc_address(f)) {
+            if !GlFeatures::is_context_valid(&mut |f| surface.get_proc_address(f)) {
                 return Err(Error::InvalidContext);
             }
 

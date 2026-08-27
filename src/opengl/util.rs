@@ -4,6 +4,7 @@ use std::ffi::{CStr, c_void};
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
+/// A list of OpenGL features/limits/extensions supported.
 pub struct GlFeatures {
     pub version: glow::Version,
     pub uniform_buffers: bool,
@@ -31,29 +32,29 @@ pub struct GlFeatures {
     pub storage_buffer_offset_alignment: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum ProgramBinding {
-    Unbound,
-    Buffer { index: u32, size: u32, role: BufferRole },
-    Texture2D { index: u32 },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PushConstant {
-    pub start: u32,
-    pub end: u32,
-
-    pub location: glow::NativeUniformLocation,
-    pub upload: unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum FramebufferStorage {
-    Texture { texture: glow::Texture },
-    Renderbuffer { renderbuffer: glow::Renderbuffer },
-}
-
 impl GlFeatures {
+    /// Check if the OpenGL context is valid by checking for presence of certain functions and
+    /// values.
+    pub unsafe fn is_context_valid(loader: &mut dyn FnMut(&CStr) -> *const c_void) -> bool {
+        unsafe {
+            let gl_get_string = loader(c"glGetString");
+            if gl_get_string.addr() < 8 || gl_get_string.addr() == usize::MAX {
+                return false;
+            }
+
+            let gl_get_string: extern "system" fn(u32) -> *const i8 = core::mem::transmute(gl_get_string.addr());
+            let version_string = gl_get_string(glow::VERSION);
+            if version_string.addr() < 8 || version_string.addr() == usize::MAX {
+                return false;
+            }
+
+            true
+        }
+    }
+
+    /// Query the OpenGL context for supported features and limits.
+    ///
+    /// Returns `None` if the context is too old to support the minimum required features.
     pub unsafe fn from_context(gl: &glow::Context) -> Option<Self> {
         unsafe {
             let version = gl.version();
@@ -89,7 +90,7 @@ impl GlFeatures {
             let max_color_attachments = gl.get_parameter_i32(glow::MAX_COLOR_ATTACHMENTS) as u32;
             let max_draw_buffers = gl.get_parameter_i32(glow::MAX_DRAW_BUFFERS) as u32;
 
-            if !baseline_support || !uniform_buffers {
+            if !baseline_support {
                 return None;
             }
 
@@ -157,6 +158,7 @@ impl GlFeatures {
         }
     }
 
+    /// Maximum buffer size for the given role.
     pub fn max_buffer_size(&self, role: BufferRole) -> u32 {
         match role {
             BufferRole::Uniform => self.max_uniform_buffer_size,
@@ -165,6 +167,7 @@ impl GlFeatures {
         }
     }
 
+    /// Buffer alignment for the given role.
     pub fn buffer_alignment(&self, role: BufferRole) -> u32 {
         match role {
             BufferRole::Uniform => self.uniform_buffer_offset_alignment,
@@ -173,6 +176,7 @@ impl GlFeatures {
         }
     }
 
+    /// Maximum supported GLSL version.
     pub fn glsl_version(&self) -> ShaderFormat {
         if self.version.is_embedded {
             let glsl = match (self.version.major, self.version.minor) {
@@ -195,6 +199,28 @@ impl GlFeatures {
             ShaderFormat::Glsl(glsl)
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ProgramBinding {
+    Unbound,
+    Buffer { index: u32, size: u32, role: BufferRole },
+    Texture2D { index: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PushConstant {
+    pub start: u32,
+    pub end: u32,
+
+    pub location: glow::NativeUniformLocation,
+    pub upload: unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum FramebufferStorage {
+    Texture { texture: glow::Texture },
+    Renderbuffer { renderbuffer: glow::Renderbuffer },
 }
 
 impl FramebufferStorage {
@@ -296,23 +322,6 @@ impl FramebufferStorage {
     }
 }
 
-pub unsafe fn is_context_valid(loader: &mut dyn FnMut(&CStr) -> *const c_void) -> bool {
-    unsafe {
-        let gl_get_string = loader(c"glGetString");
-        if gl_get_string.addr() < 8 || gl_get_string.addr() == usize::MAX {
-            return false;
-        }
-
-        let gl_get_string: extern "system" fn(u32) -> *const i8 = core::mem::transmute(gl_get_string.addr());
-        let version_string = gl_get_string(glow::VERSION);
-        if version_string.addr() < 8 || version_string.addr() == usize::MAX {
-            return false;
-        }
-
-        true
-    }
-}
-
 pub unsafe fn prepare_pipeline_bindings(
     gl: &glow::Context,
     features: &GlFeatures,
@@ -402,6 +411,10 @@ pub unsafe fn prepare_push_constants(
     uniforms
         .iter()
         .filter_map(|(offset, name)| unsafe {
+            if offset % 4 != 0 {
+                return Some(Err(Error::UnsupportedFeature));
+            }
+
             // if unbound, we just ignore it
             let index = gl.get_uniform_indices(program, &[name]).first().copied().flatten()?;
             let info = gl.get_active_uniform(program, index)?;
@@ -418,7 +431,7 @@ pub unsafe fn prepare_push_constants(
                 glow::FLOAT_MAT3 => 36,
                 glow::FLOAT_MAT3x4 | glow::FLOAT_MAT4x3 => 48,
                 glow::FLOAT_MAT4 => 64,
-                _ => return None,
+                _ => return Some(Err(Error::UnsupportedFeature)),
             };
 
             Some(Ok(PushConstant {
@@ -433,91 +446,77 @@ pub unsafe fn prepare_push_constants(
 
 fn push_constant_upload_for(utype: u32) -> unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]) {
     #[inline(always)]
-    unsafe fn read_f32<const INDEX: usize>(data: &[u8]) -> f32 {
-        unsafe { f32::from_ne_bytes(data[4 * INDEX..4 * INDEX + 4].try_into().unwrap_unchecked()) }
-    }
-
-    #[inline(always)]
-    unsafe fn read_i32<const INDEX: usize>(data: &[u8]) -> i32 {
-        unsafe { i32::from_ne_bytes(data[4 * INDEX..4 * INDEX + 4].try_into().unwrap_unchecked()) }
-    }
-
-    #[inline(always)]
-    unsafe fn read_u32<const INDEX: usize>(data: &[u8]) -> u32 {
-        unsafe { u32::from_ne_bytes(data[4 * INDEX..4 * INDEX + 4].try_into().unwrap_unchecked()) }
+    unsafe fn transmute_slice<T>(data: &[u8]) -> &[T] {
+        debug_assert!(data.as_ptr().cast::<T>().is_aligned());
+        debug_assert!(data.len().is_multiple_of(size_of::<T>()));
+        unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, data.len() / size_of::<T>()) }
     }
 
     match utype {
         glow::FLOAT => |gl, location, data| unsafe {
-            gl.uniform_1_f32(Some(&location), read_f32::<0>(data));
+            gl.uniform_1_f32_slice(Some(&location), transmute_slice::<f32>(data));
         },
         glow::FLOAT_VEC2 => |gl, location, data| unsafe {
-            gl.uniform_2_f32(Some(&location), read_f32::<0>(data), read_f32::<1>(data));
+            gl.uniform_2_f32_slice(Some(&location), transmute_slice::<f32>(data));
         },
         glow::FLOAT_VEC3 => |gl, location, data| unsafe {
-            gl.uniform_3_f32(
-                Some(&location),
-                read_f32::<0>(data),
-                read_f32::<1>(data),
-                read_f32::<2>(data),
-            );
+            gl.uniform_3_f32_slice(Some(&location), transmute_slice::<f32>(data));
         },
         glow::FLOAT_VEC4 => |gl, location, data| unsafe {
-            gl.uniform_4_f32(
-                Some(&location),
-                read_f32::<0>(data),
-                read_f32::<1>(data),
-                read_f32::<2>(data),
-                read_f32::<3>(data),
-            );
+            gl.uniform_4_f32_slice(Some(&location), transmute_slice::<f32>(data));
         },
         glow::INT => |gl, location, data| unsafe {
-            gl.uniform_1_i32(Some(&location), read_i32::<0>(data));
+            gl.uniform_1_i32_slice(Some(&location), transmute_slice::<i32>(data));
         },
         glow::INT_VEC2 => |gl, location, data| unsafe {
-            gl.uniform_2_i32(Some(&location), read_i32::<0>(data), read_i32::<1>(data));
+            gl.uniform_2_i32_slice(Some(&location), transmute_slice::<i32>(data));
         },
         glow::INT_VEC3 => |gl, location, data| unsafe {
-            gl.uniform_3_i32(
-                Some(&location),
-                read_i32::<0>(data),
-                read_i32::<1>(data),
-                read_i32::<2>(data),
-            );
+            gl.uniform_3_i32_slice(Some(&location), transmute_slice::<i32>(data));
         },
         glow::INT_VEC4 => |gl, location, data| unsafe {
-            gl.uniform_4_i32(
-                Some(&location),
-                read_i32::<0>(data),
-                read_i32::<1>(data),
-                read_i32::<2>(data),
-                read_i32::<3>(data),
-            );
+            gl.uniform_4_i32_slice(Some(&location), transmute_slice::<i32>(data));
         },
         glow::UNSIGNED_INT => |gl, location, data| unsafe {
-            gl.uniform_1_u32(Some(&location), read_u32::<0>(data));
+            gl.uniform_1_u32_slice(Some(&location), transmute_slice::<u32>(data));
         },
         glow::UNSIGNED_INT_VEC2 => |gl, location, data| unsafe {
-            gl.uniform_2_u32(Some(&location), read_u32::<0>(data), read_u32::<1>(data));
+            gl.uniform_2_u32_slice(Some(&location), transmute_slice::<u32>(data));
         },
         glow::UNSIGNED_INT_VEC3 => |gl, location, data| unsafe {
-            gl.uniform_3_u32(
-                Some(&location),
-                read_u32::<0>(data),
-                read_u32::<1>(data),
-                read_u32::<2>(data),
-            );
+            gl.uniform_3_u32_slice(Some(&location), transmute_slice::<u32>(data));
         },
         glow::UNSIGNED_INT_VEC4 => |gl, location, data| unsafe {
-            gl.uniform_4_u32(
-                Some(&location),
-                read_u32::<0>(data),
-                read_u32::<1>(data),
-                read_u32::<2>(data),
-                read_u32::<3>(data),
-            );
+            gl.uniform_4_u32_slice(Some(&location), transmute_slice::<u32>(data));
         },
-        _ => todo!("Implement matrix types"),
+        glow::FLOAT_MAT2 => |gl, location, data| unsafe {
+            gl.uniform_matrix_2_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT2x3 => |gl, location, data| unsafe {
+            gl.uniform_matrix_2x3_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT2x4 => |gl, location, data| unsafe {
+            gl.uniform_matrix_2x4_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT3 => |gl, location, data| unsafe {
+            gl.uniform_matrix_3_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT3x2 => |gl, location, data| unsafe {
+            gl.uniform_matrix_3x2_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT3x4 => |gl, location, data| unsafe {
+            gl.uniform_matrix_3x4_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT4 => |gl, location, data| unsafe {
+            gl.uniform_matrix_4_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT4x2 => |gl, location, data| unsafe {
+            gl.uniform_matrix_4x2_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        glow::FLOAT_MAT4x3 => |gl, location, data| unsafe {
+            gl.uniform_matrix_4x3_f32_slice(Some(&location), false, transmute_slice::<f32>(data));
+        },
+        _ => unreachable!(),
     }
 }
 
