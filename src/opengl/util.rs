@@ -257,6 +257,7 @@ pub mod features {
         pub query_samples_primitives: bool,
         pub query_u64_result: bool,
 
+        pub max_uniform_size: u32,
         pub max_texture_size: u32,
         pub max_framebuffer_size: u32,
         pub max_framebuffer_msaa: u32,
@@ -391,6 +392,12 @@ pub mod features {
                         gl.get_parameter_i32(glow::SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT) as u32
                     } else {
                         1
+                    },
+
+                    max_uniform_size: {
+                        let vertex = gl.get_parameter_i32(glow::MAX_VERTEX_UNIFORM_COMPONENTS) as u32;
+                        let fragment = gl.get_parameter_i32(glow::MAX_FRAGMENT_UNIFORM_COMPONENTS) as u32;
+                        vertex.min(fragment).saturating_mul(4)
                     },
                 })
             }

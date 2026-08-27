@@ -280,7 +280,7 @@ impl<'a> crate::Context for Context<'a> {
 
         Features {
             shader_format: thread.features.glsl_version(),
-            push_constants_size: u32::MAX,
+            push_constants_size: thread.features.max_uniform_size,
             texture_size: thread.features.max_texture_size,
             texture_bindings: thread.features.max_texture_image_units,
             framebuffer_size: thread.features.max_framebuffer_size,
@@ -459,6 +459,10 @@ impl<'a> crate::Context for Context<'a> {
 
             let bindings = bindings::ProgramBinding::prepare(&thread.gl, &thread.features, *program, shader.bindings)?;
             let push_constants = uniforms::ProgramUniform::prepare(&thread.gl, *program, shader.uniforms)?;
+
+            if push_constants.iter().any(|x| x.end > thread.features.max_uniform_size) {
+                return Err(Error::UnsupportedFeature);
+            }
 
             let vertex_array = DisposeOnDrop::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_vertex_array(obj)
