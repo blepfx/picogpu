@@ -738,7 +738,8 @@ mod shader {
         /// The names of each uniform variable and its offset into the
         /// [`DrawRequest::push_constants`](crate::DrawRequest::push_constants) buffer.
         ///
-        /// Each uniform must be aligned to 4 bytes.
+        /// Each uniform must be aligned to its natural alignment (4 bytes for float-based uniforms,
+        /// 8 bytes for double-based uniforms, etc.)
         pub uniforms: &'a [(u32, &'a str)],
     }
 

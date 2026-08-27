@@ -28,7 +28,7 @@ pub struct Context<'a>(Rc<RefCell<ContextInner<'a>>>);
 
 struct ContextInner<'a> {
     gl: glow::Context,
-    features: GlFeatures,
+    features: features::GlFeatures,
     surface: Box<dyn Surface + 'a>,
 
     last_pipeline: Option<glow::Program>,
@@ -66,8 +66,8 @@ pub struct Pipeline<'a> {
     program: glow::Program,
 
     vertex_array: glow::VertexArray,
-    bindings: Vec<ProgramBinding>,
-    push_constants: Vec<PushConstant>,
+    bindings: Vec<bindings::ProgramBinding>,
+    uniforms: Vec<uniforms::ProgramUniform>,
 
     color_blend: BlendMode,
     depth_test: CompareFn,
@@ -106,13 +106,13 @@ pub struct Framebuffer<'a> {
 
 #[derive(Debug)]
 struct FramebufferColor {
-    storage: FramebufferStorage,
+    storage: framebuffer::FramebufferStorage,
     format: TextureFormat,
 }
 
 #[derive(Debug)]
 struct FramebufferDepthStencil {
-    storage: FramebufferStorage,
+    storage: framebuffer::FramebufferStorage,
     depth: Option<DepthFormat>,
     stencil: Option<StencilFormat>,
 }
@@ -177,12 +177,12 @@ impl<'a> Context<'a> {
         unsafe {
             surface.make_current()?;
 
-            if !GlFeatures::is_context_valid(&mut |f| surface.get_proc_address(f)) {
+            if !features::GlFeatures::is_context_valid(&mut |f| surface.get_proc_address(f)) {
                 return Err(Error::InvalidContext);
             }
 
             let gl = glow::Context::from_loader_function_cstr(|f| surface.get_proc_address(f));
-            let Some(features) = GlFeatures::from_context(&gl) else {
+            let Some(features) = features::GlFeatures::from_context(&gl) else {
                 return Err(Error::Internal(format!("opengl version too old: {:?}", gl.version())));
             };
 
@@ -457,8 +457,8 @@ impl<'a> crate::Context for Context<'a> {
             thread.gl.detach_shader(*program, *vertex);
             thread.gl.detach_shader(*program, *fragment);
 
-            let bindings = prepare_pipeline_bindings(&thread.gl, &thread.features, *program, shader.bindings)?;
-            let push_constants = prepare_push_constants(&thread.gl, *program, shader.uniforms)?;
+            let bindings = bindings::ProgramBinding::prepare(&thread.gl, &thread.features, *program, shader.bindings)?;
+            let push_constants = uniforms::ProgramUniform::prepare(&thread.gl, *program, shader.uniforms)?;
 
             let vertex_array = DisposeOnDrop::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_vertex_array(obj)
@@ -469,7 +469,7 @@ impl<'a> crate::Context for Context<'a> {
                 program: program.take(),
                 vertex_array: vertex_array.take(),
                 bindings,
-                push_constants,
+                uniforms: push_constants,
                 color_blend: layout.color_blend,
                 topology: layout.topology,
                 depth_test: layout.depth_test,
@@ -508,7 +508,7 @@ impl<'a> crate::Context for Context<'a> {
                 .enumerate()
                 .map(|(index, format)| {
                     let (gl_format, data_type, internal_format) = color_format(*format);
-                    let storage = FramebufferStorage::create(
+                    let storage = framebuffer::FramebufferStorage::create(
                         &thread.gl,
                         glow::COLOR_ATTACHMENT0 + index as u32,
                         gl_format,
@@ -531,7 +531,7 @@ impl<'a> crate::Context for Context<'a> {
                 .collect::<Result<Vec<_>, Error>>()?;
 
             let depth = if let Some((format, attachment)) = depth_stencil_format(layout.depth, layout.stencil) {
-                let storage = FramebufferStorage::create(
+                let storage = framebuffer::FramebufferStorage::create(
                     &thread.gl,
                     attachment,
                     format,
@@ -1033,9 +1033,9 @@ impl<'a> crate::Context for Context<'a> {
 
             for (i, binding) in draw.pipeline.bindings.iter().enumerate() {
                 match binding {
-                    ProgramBinding::Unbound => {}
+                    bindings::ProgramBinding::Unbound => {}
 
-                    ProgramBinding::Buffer { index, size, role } => {
+                    bindings::ProgramBinding::Buffer { index, size, role } => {
                         let (buffer, offset, data_size) = match draw.bindings.get(i) {
                             Some(BindingData::Buffer { buffer, offset, size }) => (buffer, offset, size),
                             _ => return Err(Error::BindingMismatch(i, "not a buffer")),
@@ -1067,7 +1067,7 @@ impl<'a> crate::Context for Context<'a> {
                         );
                     }
 
-                    ProgramBinding::Texture2D { index } => {
+                    bindings::ProgramBinding::Texture2D { index } => {
                         let texture = match draw.bindings.get(i) {
                             Some(BindingData::Texture { texture }) => texture.texture,
                             Some(BindingData::Framebuffer {
@@ -1115,7 +1115,7 @@ impl<'a> crate::Context for Context<'a> {
                 }
             }
 
-            for push in draw.pipeline.push_constants.iter() {
+            for push in draw.pipeline.uniforms.iter() {
                 let data = match draw.push_constants.get(push.start as usize..push.end as usize) {
                     Some(data) => data,
                     None => return Err(Error::PushConstantMismatch),
