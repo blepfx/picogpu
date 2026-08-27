@@ -11,8 +11,8 @@
 mod surface;
 mod util;
 
-use crate::*;
 use glow::HasContext;
+use picogpu_core::*;
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::mem::replace;
@@ -266,7 +266,7 @@ impl<'a> Context<'a> {
     }
 }
 
-impl<'a> crate::Context for Context<'a> {
+impl<'a> picogpu_core::Context for Context<'a> {
     type Buffer = Buffer<'a>;
     type Texture = Texture<'a>;
     type Pipeline = Pipeline<'a>;

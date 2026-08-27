@@ -1,14 +1,10 @@
 #![doc = include_str!("../README.md")]
-#![warn(missing_docs, missing_debug_implementations, missing_copy_implementations)]
-//#![deny(clippy::unwrap_used, clippy::expect_used)]
 
-mod context;
+pub use picogpu_core::*;
 
-// #[cfg(feature = "metal")]
-// pub mod metal;
+#[cfg(feature = "metal")]
+pub use picogpu_metal as metal;
 #[cfg(feature = "opengl")]
-pub mod opengl;
-// #[cfg(feature = "vulkan")]
-// pub mod vulkan;
-
-pub use context::*;
+pub use picogpu_opengl as opengl;
+#[cfg(feature = "vulkan")]
+pub use picogpu_vulkan as vulkan;

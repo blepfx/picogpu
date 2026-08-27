@@ -4,20 +4,50 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-glow = { version = "0.18", optional = true }
-# ash = { version = "0.38", optional = true }
-# objc2 = { version = "0.6.2", optional = true }
-# objc2-metal = { version = "0.3.2", optional = true }
+picogpu-core = { workspace = true }
+picogpu-opengl = { workspace = true, optional = true }
+picogpu-vulkan = { workspace = true, optional = true }
+picogpu-metal = { workspace = true, optional = true }
 
 [dev-dependencies]
 picoview = { git = "https://github.com/blepfx/picoview.git" }
 
 [features]
-default = ["opengl"]
-opengl = ["dep:glow"]
-# vulkan = ["dep:ash"]
-# metal = ["dep:objc2", "dep:objc2-metal"]
+default = ["opengl", "vulkan", "metal"]
+opengl = ["dep:picogpu-opengl"]
+vulkan = ["dep:picogpu-vulkan"]
+metal = ["dep:picogpu-metal"]
 
 [[example]]
 name = "opengl"
 required-features = ["opengl"]
+
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/picogpu-core", 
+    "crates/picogpu-metal", 
+    "crates/picogpu-opengl", 
+    "crates/picogpu-vulkan",
+]
+
+[workspace.dependencies]
+glow = { version = "0.18" }
+ash = { version = "0.38" }
+objc2 = { version = "0.6.2" }
+objc2-metal = { version = "0.3.2" }
+
+picogpu-core = { path = "crates/picogpu-core" }
+picogpu-opengl = { path = "crates/picogpu-opengl" }
+picogpu-vulkan = { path = "crates/picogpu-vulkan" }
+picogpu-metal = { path = "crates/picogpu-metal" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+missing_copy_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

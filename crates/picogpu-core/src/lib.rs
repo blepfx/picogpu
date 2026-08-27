@@ -454,7 +454,6 @@ mod buffer {
 mod texture {
     /// Texture format, which determines how the color pixel data is stored and/or interpreted.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[non_exhaustive]
     pub enum TextureFormat {
         /// 8-bit unsigned normalized red channel (0..1)
         R8,

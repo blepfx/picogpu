@@ -1,0 +1,11 @@
+[package]
+name = "picogpu-opengl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+picogpu-core = { workspace = true }
+glow = { workspace = true }
+
+[lints]
+workspace = true
