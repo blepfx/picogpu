@@ -1,11 +1,11 @@
-use crate::*;
 use glow::HasContext;
+use picogpu_core::*;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 
 pub unsafe fn apply_pipeline(gl: &glow::Context, pipeline: &super::Pipeline) {
     unsafe {
-        gl.use_program(Some(pipeline.program));
+        gl.use_program(Some(pipeline.shader.program));
         gl.bind_vertex_array(Some(pipeline.vertex_array));
 
         // color blend
@@ -448,8 +448,8 @@ pub mod features {
 }
 
 pub mod uniforms {
-    use crate::Error;
     use glow::HasContext;
+    use picogpu_core::Error;
     use std::mem::size_of;
 
     pub type UniformUploadFn = unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]);
@@ -603,8 +603,8 @@ pub mod uniforms {
 }
 
 pub mod bindings {
-    use crate::{BufferRole, Error};
     use glow::HasContext;
+    use picogpu_core::{BufferRole, Error};
 
     /// A single binding of a shader program (a buffer, a texture, or unbound).
     #[derive(Debug, Clone, Copy)]
@@ -710,8 +710,8 @@ pub mod bindings {
 
 pub mod framebuffer {
     use super::DisposeOnDrop;
-    use crate::Error;
     use glow::HasContext;
+    use picogpu_core::Error;
 
     #[derive(Debug, Clone, Copy)]
     pub enum FramebufferStorage {

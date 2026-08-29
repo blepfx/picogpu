@@ -63,11 +63,9 @@ pub struct Buffer<'a> {
 #[derive(Debug)]
 pub struct Pipeline<'a> {
     context: Context<'a>,
-    program: glow::Program,
+    shader: Rc<ShaderData>,
 
     vertex_array: glow::VertexArray,
-    bindings: Vec<bindings::ProgramBinding>,
-    uniforms: Vec<uniforms::ProgramUniform>,
 
     color_blend: BlendMode,
     depth_test: CompareFn,
@@ -77,6 +75,22 @@ pub struct Pipeline<'a> {
     cull_ccw: bool,
     cull_cw: bool,
     topology: PrimitiveTopology,
+}
+
+/// An OpenGL shader object.
+///
+/// See [`Context::Shader`](crate::Context::Shader) for more details.
+#[derive(Debug)]
+pub struct Shader<'a> {
+    context: Context<'a>,
+    shader: Rc<ShaderData>,
+}
+
+#[derive(Debug)]
+struct ShaderData {
+    program: glow::Program,
+    bindings: Vec<bindings::ProgramBinding>,
+    uniforms: Vec<uniforms::ProgramUniform>,
 }
 
 /// An OpenGL texture object.
@@ -269,6 +283,7 @@ impl<'a> Context<'a> {
 impl<'a> picogpu_core::Context for Context<'a> {
     type Buffer = Buffer<'a>;
     type Texture = Texture<'a>;
+    type Shader = Shader<'a>;
     type Pipeline = Pipeline<'a>;
     type Framebuffer = Framebuffer<'a>;
     type Fence = Fence<'a>;
@@ -401,10 +416,10 @@ impl<'a> picogpu_core::Context for Context<'a> {
         })
     }
 
-    fn create_pipeline(&self, layout: PipelineLayout) -> Result<Self::Pipeline, Error> {
+    unsafe fn create_shader(&self, layout: ShaderLayout<'_>) -> Result<Self::Shader, Error> {
         self.with_current(|thread| unsafe {
-            let shader = match layout.shader {
-                Shader::Glsl(shader) => shader,
+            let shader = match layout {
+                ShaderLayout::Glsl(shader) => shader,
                 _ => return Err(Error::UnsupportedFormat),
             };
 
@@ -458,22 +473,33 @@ impl<'a> picogpu_core::Context for Context<'a> {
             thread.gl.detach_shader(*program, *fragment);
 
             let bindings = bindings::ProgramBinding::prepare(&thread.gl, &thread.features, *program, shader.bindings)?;
-            let push_constants = uniforms::ProgramUniform::prepare(&thread.gl, *program, shader.uniforms)?;
+            let uniforms = uniforms::ProgramUniform::prepare(&thread.gl, *program, shader.uniforms)?;
 
-            if push_constants.iter().any(|x| x.end > thread.features.max_uniform_size) {
+            if uniforms.iter().any(|x| x.end > thread.features.max_uniform_size) {
                 return Err(Error::UnsupportedFeature);
             }
 
+            Ok(Shader {
+                context: self.clone(),
+                shader: Rc::new(ShaderData {
+                    program: program.take(),
+                    bindings,
+                    uniforms,
+                }),
+            })
+        })
+    }
+
+    fn create_pipeline(&self, shader: &Self::Shader, layout: PipelineLayout) -> Result<Self::Pipeline, Error> {
+        self.with_current(|thread| unsafe {
             let vertex_array = DisposeOnDrop::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_vertex_array(obj)
             });
 
             Ok(Pipeline {
                 context: self.clone(),
-                program: program.take(),
+                shader: shader.shader.clone(),
                 vertex_array: vertex_array.take(),
-                bindings,
-                uniforms: push_constants,
                 color_blend: layout.color_blend,
                 topology: layout.topology,
                 depth_test: layout.depth_test,
@@ -1004,8 +1030,8 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 thread.gl.bind_framebuffer(glow::FRAMEBUFFER, draw.target.framebuffer);
             }
 
-            if thread.last_pipeline != Some(draw.pipeline.program) {
-                thread.last_pipeline = Some(draw.pipeline.program);
+            if thread.last_pipeline != Some(draw.pipeline.shader.program) {
+                thread.last_pipeline = Some(draw.pipeline.shader.program);
                 util::apply_pipeline(&thread.gl, draw.pipeline);
             }
 
@@ -1035,7 +1061,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 }
             }
 
-            for (i, binding) in draw.pipeline.bindings.iter().enumerate() {
+            for (i, binding) in draw.pipeline.shader.bindings.iter().enumerate() {
                 match binding {
                     bindings::ProgramBinding::Unbound => {}
 
@@ -1119,7 +1145,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 }
             }
 
-            for push in draw.pipeline.uniforms.iter() {
+            for push in draw.pipeline.shader.uniforms.iter() {
                 let data = match draw.push_constants.get(push.start as usize..push.end as usize) {
                     Some(data) => data,
                     None => return Err(Error::PushConstantMismatch),
@@ -1176,10 +1202,25 @@ impl Drop for Texture<'_> {
     }
 }
 
+impl Drop for Shader<'_> {
+    fn drop(&mut self) {
+        let _ = self.context.with_current(|thread| unsafe {
+            if let Some(shader) = Rc::get_mut(&mut self.shader) {
+                thread.gl.delete_program(shader.program);
+            }
+
+            Ok(())
+        });
+    }
+}
+
 impl Drop for Pipeline<'_> {
     fn drop(&mut self) {
         let _ = self.context.with_current(|thread| unsafe {
-            thread.gl.delete_program(self.program);
+            if let Some(shader) = Rc::get_mut(&mut self.shader) {
+                thread.gl.delete_program(shader.program);
+            }
+
             thread.gl.delete_vertex_array(self.vertex_array);
             Ok(())
         });

@@ -1,4 +1,4 @@
-use crate::Error;
+use picogpu_core::Error;
 use std::ffi::{CStr, c_void};
 
 /// A trait representing an OpenGL surface. This must be implemented by the user of the OpenGL

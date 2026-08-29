@@ -114,9 +114,12 @@ fn main() {
                 uniforms: &[(0, "color"), (16, "offset")],
             };
 
+            let shader = unsafe { context.create_shader(ShaderLayout::Glsl(shader)).unwrap() };
+
             context
                 .create_pipeline(
-                    PipelineLayout::new(shader)
+                    &shader,
+                    PipelineLayout::new()
                         .with_color_outputs(&[TextureFormat::RGBA8])
                         .with_color_blend(BlendMode::ALPHA),
                 )

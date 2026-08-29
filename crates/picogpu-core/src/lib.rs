@@ -1,3 +1,5 @@
+//! Core types and traits for the `picogpu` library.
+
 use std::error;
 use std::fmt::{self, Debug};
 use std::time::Duration;
@@ -16,6 +18,9 @@ pub trait Context: Sized {
     type Buffer: Debug;
     /// A texture object, used for storing image data on the GPU
     type Texture: Debug;
+    /// A shader object, used for storing a compiled shader program on the GPU. Used for creating
+    /// pipelines.
+    type Shader: Debug;
     /// A pipeline object, represents a shader program and associated draw state (blend mode,
     /// stencil, depth test, etc.)
     type Pipeline: Debug;
@@ -31,12 +36,38 @@ pub trait Context: Sized {
     #[must_use]
     fn features(&self) -> Features;
 
+    /// Creates a new shader with the given source code/bytecode, and returns a handle to it.
+    ///
+    /// # Errors
+    /// - [`Error::UnsupportedFormat`] if the shader format used in the pipeline is not supported.
+    /// - [`Error::UnsupportedBinding`] if the shader requires more bindings than what is supported.
+    /// - [`Error::Compile`] if an error occurs while compiling the shader for the pipeline.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
+    /// - [`Error::Internal`] if an internal error occurs while creating the pipeline.
+    ///
+    /// # Safety
+    /// `picogpu` doesn't do any validation of the shader source code or bytecode, and assumes that
+    /// the user is providing valid shader code. Users must ensure that the shader code is actually
+    /// valid.
+    unsafe fn create_shader(&self, shader: ShaderLayout<'_>) -> Result<Self::Shader, Error>;
+
+    /// Creates a new pipeline with the given layout, and returns a handle to it.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
+    /// - [`Error::Internal`] if an internal error occurs while creating the pipeline.
+    fn create_pipeline(&self, shader: &Self::Shader, layout: PipelineLayout) -> Result<Self::Pipeline, Error>;
+
     /// Creates a new buffer with the given layout, and returns a handle to it.
     ///
     /// # Errors
     /// - [`Error::UnsupportedSize`] if the requested buffer size is larger than what is supported.
     ///   Note that the alignment requirement does not apply here (a backend could allocate more
     ///   memory than requested if needed).
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while creating the buffer.
     fn create_buffer(&self, layout: BufferLayout) -> Result<Self::Buffer, Error>;
 
@@ -50,18 +81,10 @@ pub trait Context: Sized {
     /// - [`Error::UnsupportedSize`] if the requested texture dimensions are larger than what is
     ///   supported.
     /// - [`Error::UnsupportedFormat`] if the requested texture format is not supported.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while creating the texture.
     fn create_texture(&self, layout: TextureLayout) -> Result<Self::Texture, Error>;
-
-    /// Creates a new pipeline with the given layout, and returns a handle to it.
-    ///
-    /// # Errors
-    /// - [`Error::UnsupportedFormat`] if the shader format used in the pipeline is not supported.
-    /// - [`Error::UnsupportedBinding`] if the pipeline layout requires more bindings than what is
-    ///   supported.
-    /// - [`Error::Compile`] if an error occurs while compiling the shader for the pipeline.
-    /// - [`Error::Internal`] if an internal error occurs while creating the pipeline.
-    fn create_pipeline(&self, layout: PipelineLayout) -> Result<Self::Pipeline, Error>;
 
     /// Creates a new framebuffer with the given layout, and returns a handle to it.
     ///
@@ -77,6 +100,8 @@ pub trait Context: Sized {
     /// - [`Error::UnsupportedFormat`] if the requested color/depth/stencil format is not supported,
     ///   if the requested MSAA sample count is not supported, if the requested number of
     ///   attachments is not supported, or if too many attachments were requested.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while creating the framebuffer.
     fn create_framebuffer(&self, layout: FramebufferLayout) -> Result<Self::Framebuffer, Error>;
 
@@ -88,6 +113,8 @@ pub trait Context: Sized {
     ///   [`BufferLayout::can_upload`] flag.
     /// - [`Error::InvalidBounds`] if the offset and data size exceed the buffer capacity, or if the
     ///   offset does not match alignment requirements for the buffer layout.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while uploading the data.
     fn upload_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &[u8]) -> Result<(), Error>;
 
@@ -107,6 +134,8 @@ pub trait Context: Sized {
     ///   [`BufferLayout::can_download`] flag.
     /// - [`Error::InvalidBounds`] if the offset exceeds the buffer capacity, or if the offset does
     ///   not match alignment requirements for the buffer layout.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while downloading the data.
     fn download_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &mut [u8]) -> Result<(), Error>;
 
@@ -141,6 +170,8 @@ pub trait Context: Sized {
     /// - [`Error::InvalidBounds`] if the destination bounds exceed the texture dimensions, the
     ///   source bounds exceed the buffer capacity, or if the offset does not match alignment
     ///   requirements for the buffer layout.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while copying the data.
     fn copy_buffer_to_texture(
         &self,
@@ -159,6 +190,8 @@ pub trait Context: Sized {
     /// - [`Error::InvalidBounds`] if the destination bounds exceed the buffer capacity, the source
     ///   bounds exceed the framebuffer dimensions, or if the offset does not match alignment
     ///   requirements for the buffer layout.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while copying the data.
     fn copy_framebuffer_to_buffer(
         &self,
@@ -175,6 +208,8 @@ pub trait Context: Sized {
     /// # Errors
     /// - [`Error::UnsupportedFeature`] if the backend does not support profiling queries.
     /// - [`Error::InvalidOperation`] if a query with the same type is already active.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while beginning the query.
     fn begin_query(&self, query: QueryType) -> Result<Self::Query, Error>;
 
@@ -183,6 +218,8 @@ pub trait Context: Sized {
     /// # Errors
     /// - [`Error::InvalidResource`] if the query does not belong to this context.
     /// - [`Error::InvalidOperation`] if [`Context::end_query`] was called for this query before.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while ending the query.
     fn end_query(&self, query: &Self::Query) -> Result<(), Error>;
 
@@ -191,6 +228,8 @@ pub trait Context: Sized {
     /// # Errors
     /// - [`Error::InvalidResource`] if the query does not belong to this context.
     /// - [`Error::InvalidOperation`] if [`Context::end_query`] has not been called for this query.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while reading the query.
     fn read_query(&self, query: &Self::Query) -> Result<Option<u64>, Error>;
 
@@ -207,6 +246,8 @@ pub trait Context: Sized {
     /// # Errors
     /// - [`Error::InvalidResource`] if the fence does not belong to this context.
     /// - [`Error::UnsupportedFeature`] if the backend does not support waiting on fences.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while waiting for the fence.
     fn wait_fence(&self, fence: &Self::Fence, timeout: Duration) -> Result<bool, Error>;
 
@@ -216,6 +257,8 @@ pub trait Context: Sized {
     ///
     /// # Errors
     /// - [`Error::InvalidResource`] if the framebuffer does not belong to this context.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while issuing the clear command.
     fn clear(&self, clear: ClearRequest<Self>) -> Result<(), Error>;
 
@@ -230,6 +273,8 @@ pub trait Context: Sized {
     ///   when the pipeline was created (e.g. wrong number of bindings, or wrong types of bindings).
     /// - [`Error::FramebufferInUse`] if the target framebuffer is also used as a binding resource
     ///   at the same time.
+    /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
+    ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while issuing the draw call.
     fn draw(&self, draw: DrawRequest<Self>) -> Result<(), Error>;
 
@@ -713,7 +758,7 @@ mod shader {
     /// representation and requires you to pre-compile shaders for each backend.
     #[derive(Debug, Clone, Copy)]
     #[non_exhaustive]
-    pub enum Shader<'a> {
+    pub enum ShaderLayout<'a> {
         /// GLSL shader representation.
         Glsl(ShaderGlsl<'a>),
         /// SPIR-V shader representation.
@@ -755,13 +800,13 @@ mod shader {
         pub fragment_entry: &'a str,
     }
 
-    impl<'a> From<ShaderGlsl<'a>> for Shader<'a> {
+    impl<'a> From<ShaderGlsl<'a>> for ShaderLayout<'a> {
         fn from(value: ShaderGlsl<'a>) -> Self {
             Self::Glsl(value)
         }
     }
 
-    impl<'a> From<ShaderSpirV<'a>> for Shader<'a> {
+    impl<'a> From<ShaderSpirV<'a>> for ShaderLayout<'a> {
         fn from(value: ShaderSpirV<'a>) -> Self {
             Self::SpirV(value)
         }
@@ -786,9 +831,6 @@ mod pipeline {
     /// - How the output color is determined (blending)
     #[derive(Debug, Clone)]
     pub struct PipelineLayout<'a> {
-        /// The shader (vertex and fragment) used by this pipeline
-        pub shader: Shader<'a>,
-
         /// The color outputs of this pipeline.
         pub color_outputs: &'a [TextureFormat],
 
@@ -1041,12 +1083,23 @@ mod pipeline {
         };
     }
 
+    impl Default for BlendMode {
+        fn default() -> Self {
+            Self::OVERWRITE
+        }
+    }
+
+    impl Default for PipelineLayout<'_> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl<'a> PipelineLayout<'a> {
         /// Creates a new pipeline layout.
         #[must_use]
-        pub fn new(shader: impl Into<Shader<'a>>) -> Self {
+        pub fn new() -> Self {
             Self {
-                shader: shader.into(),
                 color_outputs: &[],
                 color_blend: BlendMode::OVERWRITE,
                 depth_test: CompareFn::Always,
