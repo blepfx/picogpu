@@ -22,9 +22,11 @@ fn main() {
     picoview::WindowBuilder::new(|window| {
         let context = opengl::Context::new(GlSurfaceAdapter(window.opengl().unwrap())).unwrap();
 
-        context.attach_debug_callback(|kind, message| {
-            println!("[{:?}] {}", kind, message);
-        });
+        context
+            .attach_debug_callback(|kind, message| {
+                println!("[{:?}] {}", kind, message);
+            })
+            .unwrap();
 
         let texture = {
             let texture = context

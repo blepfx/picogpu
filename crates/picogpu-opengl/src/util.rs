@@ -1,7 +1,5 @@
 use glow::HasContext;
 use picogpu_core::*;
-use std::mem::ManuallyDrop;
-use std::ops::Deref;
 
 pub unsafe fn apply_pipeline(gl: &glow::Context, pipeline: &super::Pipeline) {
     unsafe {
@@ -170,8 +168,8 @@ pub fn depth_stencil_format(depth: Option<DepthFormat>, stencil: Option<StencilF
         (Some(DepthFormat::D32F), Some(StencilFormat::S8)) => (glow::DEPTH32F_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
         (Some(DepthFormat::D24), None) => (glow::DEPTH24_STENCIL8, glow::DEPTH_ATTACHMENT),
         (Some(DepthFormat::D32F), None) => (glow::DEPTH32F_STENCIL8, glow::DEPTH_ATTACHMENT),
-        // we use a combined depth/stencil format for stencil-only attachments since OpenGL doesn't support stencil-only
-        // renderbuffers up until OpenGL 4.3
+        // we use a combined depth/stencil format for stencil-only attachments since OpenGL doesn't
+        // support stencil-only renderbuffers up until OpenGL 4.3
         (None, Some(StencilFormat::S8)) => (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
         (None, None) => return None,
     })
@@ -203,37 +201,6 @@ pub fn query_target(query: QueryType) -> u32 {
         QueryType::Occlusion(OcclusionTest::Samples) => glow::SAMPLES_PASSED,
         QueryType::Occlusion(OcclusionTest::Exact) => glow::ANY_SAMPLES_PASSED,
         QueryType::Occlusion(OcclusionTest::Conservative) => glow::ANY_SAMPLES_PASSED_CONSERVATIVE,
-    }
-}
-
-pub struct DisposeOnDrop<T, F: FnOnce(T)>(ManuallyDrop<(T, F)>);
-
-impl<T, F: FnOnce(T)> DisposeOnDrop<T, F> {
-    pub fn new(value: T, dispose_fn: F) -> Self {
-        Self(ManuallyDrop::new((value, dispose_fn)))
-    }
-
-    pub fn take(mut self) -> T {
-        let value = unsafe { ManuallyDrop::take(&mut self.0).0 };
-        core::mem::forget(self);
-        value
-    }
-}
-
-impl<T, F: FnOnce(T)> Deref for DisposeOnDrop<T, F> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.0
-    }
-}
-
-impl<T, F: FnOnce(T)> Drop for DisposeOnDrop<T, F> {
-    fn drop(&mut self) {
-        unsafe {
-            let (value, dispose) = ManuallyDrop::take(&mut self.0);
-            dispose(value);
-        }
     }
 }
 
@@ -275,19 +242,19 @@ pub mod features {
         /// Check if the OpenGL context is valid by checking for presence of certain functions and
         /// values.
         pub unsafe fn is_context_valid(loader: &mut dyn FnMut(&CStr) -> *const c_void) -> bool {
+            fn is_null_like(addr: usize) -> bool {
+                addr < 8 || addr == usize::MAX
+            }
+
             unsafe {
                 let gl_get_string = loader(c"glGetString");
-                if gl_get_string.addr() < 8 || gl_get_string.addr() == usize::MAX {
+                if is_null_like(gl_get_string.addr()) {
                     return false;
                 }
 
                 let gl_get_string: extern "system" fn(u32) -> *const i8 = core::mem::transmute(gl_get_string.addr());
                 let version_string = gl_get_string(glow::VERSION);
-                if version_string.addr() < 8 || version_string.addr() == usize::MAX {
-                    return false;
-                }
-
-                true
+                !is_null_like(version_string.addr())
             }
         }
 
@@ -709,7 +676,8 @@ pub mod bindings {
 }
 
 pub mod framebuffer {
-    use super::DisposeOnDrop;
+    use std::mem::DropGuard;
+
     use glow::HasContext;
     use picogpu_core::Error;
 
@@ -734,7 +702,7 @@ pub mod framebuffer {
         ) -> Result<Self, Error> {
             unsafe {
                 if bindable {
-                    let texture = DisposeOnDrop::new(gl.create_texture().map_err(Error::Internal)?, |obj| {
+                    let texture = DropGuard::new(gl.create_texture().map_err(Error::Internal)?, |obj| {
                         gl.delete_texture(obj)
                     });
 
@@ -771,10 +739,10 @@ pub mod framebuffer {
                     gl.framebuffer_texture_2d(glow::FRAMEBUFFER, attachment, glow::TEXTURE_2D, Some(*texture), 0);
 
                     Ok(FramebufferStorage::Texture {
-                        texture: texture.take(),
+                        texture: DropGuard::dismiss(texture),
                     })
                 } else {
-                    let buffer = DisposeOnDrop::new(gl.create_renderbuffer().map_err(Error::Internal)?, |obj| {
+                    let buffer = DropGuard::new(gl.create_renderbuffer().map_err(Error::Internal)?, |obj| {
                         gl.delete_renderbuffer(obj)
                     });
 
@@ -795,7 +763,7 @@ pub mod framebuffer {
                     gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(*buffer));
 
                     Ok(FramebufferStorage::Renderbuffer {
-                        renderbuffer: buffer.take(),
+                        renderbuffer: DropGuard::dismiss(buffer),
                     })
                 }
             }

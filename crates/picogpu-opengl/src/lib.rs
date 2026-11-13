@@ -15,7 +15,7 @@ use glow::HasContext;
 use picogpu_core::*;
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
-use std::mem::replace;
+use std::mem::{DropGuard, replace};
 use std::rc::Rc;
 use std::time::Duration;
 use util::*;
@@ -223,10 +223,13 @@ impl<'a> Context<'a> {
     /// is generated.
     ///
     /// Can only be called once.
-    pub fn attach_debug_callback(&self, callback: impl Fn(DebugMessage, &str) + Send + Sync + 'static) {
+    pub fn attach_debug_callback(
+        &self,
+        callback: impl Fn(DebugMessage, &str) + Send + Sync + 'static,
+    ) -> Result<(), Error> {
         self.with_current(|thread| unsafe {
             if !thread.features.debug_callback {
-                return Ok(());
+                return Err(Error::UnsupportedFeature);
             }
 
             thread.gl.enable(glow::DEBUG_OUTPUT);
@@ -247,7 +250,6 @@ impl<'a> Context<'a> {
 
             Ok(())
         })
-        .ok();
     }
 
     /// A framebuffer handle representing the screen, used for drawing to the screen and reading
@@ -423,13 +425,13 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 _ => return Err(Error::UnsupportedFormat),
             };
 
-            let program = DisposeOnDrop::new(thread.gl.create_program().map_err(Error::Internal)?, |obj| {
+            let program = DropGuard::new(thread.gl.create_program().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_program(obj)
             });
 
             let [vertex, fragment] = [false, true].map(|is_fragment| {
                 let source = if is_fragment { shader.fragment } else { shader.vertex };
-                let shader = DisposeOnDrop::new(
+                let shader = DropGuard::new(
                     thread
                         .gl
                         .create_shader(if is_fragment {
@@ -482,7 +484,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
             Ok(Shader {
                 context: self.clone(),
                 shader: Rc::new(ShaderData {
-                    program: program.take(),
+                    program: DropGuard::dismiss(program),
                     bindings,
                     uniforms,
                 }),
@@ -492,14 +494,14 @@ impl<'a> picogpu_core::Context for Context<'a> {
 
     fn create_pipeline(&self, shader: &Self::Shader, layout: PipelineLayout) -> Result<Self::Pipeline, Error> {
         self.with_current(|thread| unsafe {
-            let vertex_array = DisposeOnDrop::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
+            let vertex_array = DropGuard::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_vertex_array(obj)
             });
 
             Ok(Pipeline {
                 context: self.clone(),
                 shader: shader.shader.clone(),
-                vertex_array: vertex_array.take(),
+                vertex_array: DropGuard::dismiss(vertex_array),
                 color_blend: layout.color_blend,
                 topology: layout.topology,
                 depth_test: layout.depth_test,
@@ -526,7 +528,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 return Err(Error::UnsupportedFormat);
             }
 
-            let framebuffer = DisposeOnDrop::new(thread.gl.create_framebuffer().map_err(Error::Internal)?, |obj| {
+            let framebuffer = DropGuard::new(thread.gl.create_framebuffer().map_err(Error::Internal)?, |obj| {
                 thread.gl.delete_framebuffer(obj)
             });
 
@@ -550,7 +552,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                         layout.is_color_bindable,
                     )?;
 
-                    Ok(DisposeOnDrop::new(
+                    Ok(DropGuard::new(
                         FramebufferColor {
                             storage,
                             format: *format,
@@ -573,7 +575,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     layout.is_color_bindable,
                 )?;
 
-                Some(DisposeOnDrop::new(
+                Some(DropGuard::new(
                     FramebufferDepthStencil {
                         storage,
                         depth: layout.depth,
@@ -594,9 +596,9 @@ impl<'a> picogpu_core::Context for Context<'a> {
 
             Ok(Framebuffer {
                 context: self.clone(),
-                framebuffer: Some(framebuffer.take()),
-                color: color.into_iter().map(|storage| storage.take()).collect(),
-                depth: depth.map(|storage| storage.take()),
+                framebuffer: Some(DropGuard::dismiss(framebuffer)),
+                color: color.into_iter().map(DropGuard::dismiss).collect(),
+                depth: depth.map(DropGuard::dismiss),
             })
         })
     }

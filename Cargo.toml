@@ -1,7 +1,8 @@
 [package]
 name = "picogpu"
-version = "0.1.0"
-edition = "2024"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
 
 [dependencies]
 picogpu-core = { workspace = true }
@@ -31,6 +32,11 @@ members = [
     "crates/picogpu-opengl", 
     "crates/picogpu-vulkan",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
 
 [workspace.dependencies]
 glow = { version = "0.18" }
