@@ -414,12 +414,23 @@ pub mod features {
     }
 }
 
-pub mod uniforms {
+pub mod bindings {
     use glow::HasContext;
-    use picogpu_core::Error;
-    use std::mem::size_of;
+    use picogpu_core::{BufferRole, Error};
 
-    pub type UniformUploadFn = unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]);
+    /// A buffer binding of a shader program.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ProgramBuffer {
+        pub index: u32,
+        pub size: u32,
+        pub role: BufferRole,
+    }
+
+    /// A texture binding of a shader program.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ProgramTexture {
+        pub index: u32,
+    }
 
     /// A uniform of a shader program. Used for "implementing" push-constants in OpenGL.
     #[derive(Debug, Clone, Copy)]
@@ -431,10 +442,122 @@ pub mod uniforms {
         pub upload: UniformUploadFn,
     }
 
+    impl ProgramBuffer {
+        /// Precompute index and limits for each buffer binding in the shader program.
+        pub unsafe fn prepare(
+            gl: &glow::Context,
+            features: &super::features::GlFeatures,
+            program: glow::Program,
+            bindings: &[&str],
+        ) -> Result<Vec<Option<Self>>, Error> {
+            let mut ubo_count = 0;
+            let mut ssbo_count = 0;
+
+            bindings
+                .iter()
+                .map(|binding| unsafe {
+                    if features.uniform_buffers
+                        && let Some(index) = gl.get_uniform_block_index(program, binding)
+                    {
+                        if ubo_count >= features.max_uniform_buffer_bindings {
+                            return Err(Error::UnsupportedBinding);
+                        }
+
+                        ubo_count += 1;
+
+                        let size =
+                            gl.get_active_uniform_block_parameter_i32(program, index, glow::UNIFORM_BLOCK_DATA_SIZE)
+                                as u32;
+
+                        return Ok(Some(Self {
+                            index,
+                            size,
+                            role: BufferRole::Uniform,
+                        }));
+                    }
+
+                    if features.storage_buffers
+                        && let Some(index) = gl.get_shader_storage_block_index(program, binding)
+                    {
+                        if ssbo_count >= features.max_storage_buffer_bindings {
+                            return Err(Error::UnsupportedBinding);
+                        }
+
+                        ssbo_count += 1;
+
+                        let data = gl.get_program_resource_i32(
+                            program,
+                            glow::SHADER_STORAGE_BLOCK,
+                            index,
+                            &[glow::BUFFER_DATA_SIZE],
+                        );
+
+                        return Ok(Some(Self {
+                            index,
+                            size: data.first().copied().unwrap_or(0) as u32,
+                            role: BufferRole::Storage,
+                        }));
+                    }
+
+                    Ok(None)
+                })
+                .collect()
+        }
+    }
+
+    impl ProgramTexture {
+        /// Precompute index for each texture binding in the shader program.
+        pub unsafe fn prepare(
+            gl: &glow::Context,
+            features: &super::features::GlFeatures,
+            program: glow::Program,
+            bindings: &[&str],
+        ) -> Result<Vec<Option<Self>>, Error> {
+            unsafe {
+                gl.use_program(Some(program));
+            }
+
+            let mut texture_index = 0;
+            let uniforms = unsafe { gl.get_uniform_indices(program, bindings) };
+
+            bindings
+                .iter()
+                .zip(uniforms)
+                .map(|(binding, uniform)| unsafe {
+                    let Some(uniform) = uniform else {
+                        return Ok(None); // unbound
+                    };
+
+                    let Some(location) = gl.get_uniform_location(program, binding) else {
+                        return Ok(None); // unbound
+                    };
+
+                    let Some(info) = gl.get_active_uniform(program, uniform) else {
+                        return Ok(None); // unbound
+                    };
+
+                    if info.utype != glow::SAMPLER_2D {
+                        return Err(Error::UnsupportedBinding); // wrong type
+                    }
+
+                    if texture_index >= features.max_texture_image_units {
+                        return Err(Error::UnsupportedBinding); // too many image units
+                    }
+
+                    let index = texture_index;
+                    texture_index += 1;
+                    gl.uniform_1_i32(Some(&location), index as i32);
+                    Ok(Some(Self { index }))
+                })
+                .collect()
+        }
+    }
+
     impl ProgramUniform {
         /// Query a list of uniforms to use as push constants for a shader program.
         pub unsafe fn prepare(
             gl: &glow::Context,
+            features: &super::features::GlFeatures,
             program: glow::Program,
             uniforms: &[(u32, &str)],
         ) -> Result<Vec<Self>, Error> {
@@ -449,17 +572,21 @@ pub mod uniforms {
 
                     let info = gl.get_active_uniform(program, index)?;
                     let location = gl.get_uniform_location(program, name)?;
-
-                    if offset % 4 != 0 {
-                        return Some(Err(Error::UnsupportedFeature));
-                    }
-
-                    let size = match element_size_for(info.utype) {
+                    let size = match uniform_element_size_for(info.utype) {
                         Some(size) => size,
-                        None => return Some(Err(Error::UnsupportedFeature)),
+                        None => return Some(Err(Error::UnsupportedBinding)),
                     };
 
-                    let upload = create_upload_fn_for(info.utype);
+                    if offset % 4 != 0 {
+                        // unaligned :p
+                        return Some(Err(Error::UnsupportedBinding));
+                    }
+
+                    if offset + size > features.max_uniform_size {
+                        return Some(Err(Error::UnsupportedBinding));
+                    }
+
+                    let upload = create_upload_fn_for_uniform(info.utype);
 
                     Some(Ok(ProgramUniform {
                         start: *offset,
@@ -472,10 +599,12 @@ pub mod uniforms {
         }
     }
 
+    pub type UniformUploadFn = unsafe fn(&glow::Context, glow::NativeUniformLocation, &[u8]);
+
     /// Get size for a single element of the given uniform type.
     ///
     /// Returns `None` if the type is unsupported.
-    fn element_size_for(utype: u32) -> Option<u32> {
+    fn uniform_element_size_for(utype: u32) -> Option<u32> {
         match utype {
             glow::FLOAT | glow::INT | glow::UNSIGNED_INT => Some(4),
             glow::FLOAT_VEC2 | glow::INT_VEC2 | glow::UNSIGNED_INT_VEC2 => Some(8),
@@ -492,7 +621,7 @@ pub mod uniforms {
     }
 
     /// Get the uploader function for the given uniform type.
-    fn create_upload_fn_for(utype: u32) -> UniformUploadFn {
+    fn create_upload_fn_for_uniform(utype: u32) -> UniformUploadFn {
         #[inline(always)]
         unsafe fn transmute_slice<T>(data: &[u8]) -> &[T] {
             debug_assert!(data.as_ptr().cast::<T>().is_aligned());
@@ -569,117 +698,10 @@ pub mod uniforms {
     }
 }
 
-pub mod bindings {
-    use glow::HasContext;
-    use picogpu_core::{BufferRole, Error};
-
-    /// A single binding of a shader program (a buffer, a texture, or unbound).
-    #[derive(Debug, Clone, Copy)]
-    pub enum ProgramBinding {
-        /// The binding is unbound (not used by the shader program).
-        Unbound,
-        /// The binding is a buffer (uniform or storage).
-        Buffer { index: u32, size: u32, role: BufferRole },
-        /// The binding is a 2D sampler.
-        Texture2D { index: u32 },
-    }
-
-    impl ProgramBinding {
-        /// Query a list of bindings for a shader program and set-up the texture bindings for
-        /// sampler uniforms.
-        pub unsafe fn prepare(
-            gl: &glow::Context,
-            features: &super::features::GlFeatures,
-            program: glow::Program,
-            bindings: &[&str],
-        ) -> Result<Vec<Self>, Error> {
-            let mut texture_index = 0;
-            let mut uniform_index = 0;
-            let mut storage_index = 0;
-
-            // needed so we can set uniforms for texture bindings
-            unsafe {
-                gl.use_program(Some(program));
-            }
-
-            bindings
-                .iter()
-                .enumerate()
-                .map(|(i, binding)| unsafe {
-                    if features.uniform_buffers
-                        && let Some(index) = gl.get_uniform_block_index(program, binding)
-                    {
-                        if uniform_index >= features.max_uniform_buffer_bindings {
-                            return Err(Error::UnsupportedBinding(i));
-                        }
-
-                        uniform_index += 1;
-
-                        let size =
-                            gl.get_active_uniform_block_parameter_i32(program, index, glow::UNIFORM_BLOCK_DATA_SIZE)
-                                as u32;
-
-                        return Ok(Self::Buffer {
-                            index,
-                            size,
-                            role: BufferRole::Uniform,
-                        });
-                    }
-
-                    if features.storage_buffers
-                        && let Some(index) = gl.get_shader_storage_block_index(program, binding)
-                    {
-                        if storage_index >= features.max_storage_buffer_bindings {
-                            return Err(Error::UnsupportedBinding(i));
-                        }
-
-                        storage_index += 1;
-
-                        let data = gl.get_program_resource_i32(
-                            program,
-                            glow::SHADER_STORAGE_BLOCK,
-                            index,
-                            &[glow::BUFFER_DATA_SIZE],
-                        );
-
-                        return Ok(Self::Buffer {
-                            index,
-                            size: data.first().copied().unwrap_or(0) as u32,
-                            role: BufferRole::Storage,
-                        });
-                    }
-
-                    if let Some(Some(index)) = gl.get_uniform_indices(program, &[binding]).first()
-                        && let Some(info) = gl.get_active_uniform(program, *index)
-                        && let Some(location) = gl.get_uniform_location(program, binding)
-                        && info.utype == glow::SAMPLER_2D
-                    {
-                        let index = {
-                            let index = texture_index;
-                            texture_index += 1;
-                            index
-                        };
-
-                        if index >= features.max_texture_image_units {
-                            return Err(Error::UnsupportedBinding(i));
-                        }
-
-                        gl.uniform_1_i32(Some(&location), index as i32);
-                        return Ok(Self::Texture2D { index });
-                    }
-
-                    Ok(Self::Unbound)
-                })
-                .collect()
-        }
-    }
-}
-
 pub mod framebuffer {
-    use std::mem::DropGuard;
-
     use glow::HasContext;
     use picogpu_core::Error;
+    use std::mem::DropGuard;
 
     #[derive(Debug, Clone, Copy)]
     pub enum FramebufferStorage {

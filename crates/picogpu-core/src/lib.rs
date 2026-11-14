@@ -350,7 +350,7 @@ pub enum Error {
     UnsupportedFeature,
     /// The pipeline binding requested is not supported by the GPU (e.g. more texture bindings than
     /// supported)
-    UnsupportedBinding(usize),
+    UnsupportedBinding,
 
     /// Trying to update a texture/buffer for a region that is out of bounds for a resource,
     /// or the bounds overlap when copying from/to the same buffer.
@@ -364,11 +364,8 @@ pub enum Error {
     /// non-existing OpenGL context)
     InvalidContext,
 
-    /// The push constants provided do not match the pipeline description (either too small or too
-    /// large)
-    PushConstantMismatch,
     /// The binding provided does not match the pipeline description
-    BindingMismatch(usize, &'static str),
+    BindingMismatch,
     /// Attempt to draw to a framebuffer that is also used as a binding resource at the same time.
     FramebufferInUse,
 
@@ -392,18 +389,15 @@ impl fmt::Display for Error {
             Error::UnsupportedFeature => {
                 write!(f, "requested feature is not supported by the backend")
             }
-            Error::UnsupportedBinding(i) => {
-                write!(f, "unsupported binding in pipeline (index {})", i)
+            Error::UnsupportedBinding => {
+                write!(f, "unsupported binding in pipeline")
             }
             Error::InvalidContext => write!(f, "invalid context"),
             Error::InvalidBounds => write!(f, "invalid bounds for a resource update"),
             Error::InvalidResource => write!(f, "resource does not belong to this context"),
             Error::InvalidOperation => write!(f, "operation is not valid in the current state"),
-            Error::PushConstantMismatch => {
-                write!(f, "push constants do not match the pipeline")
-            }
-            Error::BindingMismatch(i, msg) => {
-                write!(f, "binding does not match the pipeline (index {}): {}", i, msg)
+            Error::BindingMismatch => {
+                write!(f, "binding does not match the pipeline")
             }
             Error::FramebufferInUse => write!(f, "framebuffer already in use"),
             Error::Compile(CompileStage::Fragment, msg) => {
@@ -774,10 +768,13 @@ mod shader {
         /// The fragment shader source code.
         pub fragment: &'a str,
 
-        /// The names of the shader binding variable names,
-        /// in order of their binding index
-        /// ([`DrawRequest::bindings`](crate::DrawRequest::bindings)).
-        pub bindings: &'a [&'a str],
+        /// The names of the shader buffer variable names
+        /// see ([`DrawRequest::buffers`](crate::DrawRequest::buffers)).
+        pub buffers: &'a [&'a str],
+
+        /// The names of the shader sampler variable names
+        /// see ([`DrawRequest::samplers`](crate::DrawRequest::samplers)).
+        pub samplers: &'a [&'a str],
 
         /// The names of each uniform variable and its offset into the
         /// [`DrawRequest::push_constants`](crate::DrawRequest::push_constants) buffer.
@@ -1218,9 +1215,13 @@ mod draw {
         /// The framebuffer to draw onto.
         pub target: &'a C::Framebuffer,
 
-        /// The resources to bind to the pipeline for this draw call. The binding order is
-        /// determined by the specificed pipeline layout and shader data.
-        pub bindings: &'a [BindingData<'a, C>],
+        /// The buffer regions to bind for this draw call,
+        /// in order as determined by the shader.
+        pub buffers: &'a [BindingBuffer<'a, C>],
+
+        /// The sampler bindings for this draw call,
+        /// in order as determined by the shader.
+        pub samplers: &'a [BindingSampler<'a, C>],
 
         /// The push constants to use for this draw call. Push constants are a small amount of
         /// data that can be passed to the shader without the need for a buffer binding.
@@ -1237,9 +1238,21 @@ mod draw {
         pub vertices: u32,
     }
 
-    /// A resource binding for a draw call, which can be a texture, framebuffer, or a buffer region.
+    /// A buffer binding for a draw call, specifying the buffer, offset, and size of the bound
+    /// region.
     #[derive(Debug, Clone, Copy)]
-    pub enum BindingData<'a, C: Context> {
+    pub struct BindingBuffer<'a, C: Context> {
+        /// The buffer to bind.
+        pub buffer: &'a C::Buffer,
+        /// The start of the bound region.
+        pub offset: u64,
+        /// The size of the bound region in bytes.
+        pub size: u64,
+    }
+
+    /// A sampler binding for a draw call, which can be a texture or a framebuffer.
+    #[derive(Debug, Clone, Copy)]
+    pub enum BindingSampler<'a, C: Context> {
         /// A texture/sampler binding.
         Texture {
             /// The texture to bind.
@@ -1258,15 +1271,6 @@ mod draw {
             /// attachment as bindable (e.g. `is_color_bindable` for `Color` attachment), otherwise
             /// this will result in an error.
             attachment: FramebufferAttachment,
-        },
-        /// A buffer binding.
-        Buffer {
-            /// The buffer to bind.
-            buffer: &'a C::Buffer,
-            /// The start of the bound region.
-            offset: u64,
-            /// The size of the bound region in bytes.
-            size: u64,
         },
     }
 
@@ -1319,7 +1323,8 @@ mod draw {
             Self {
                 pipeline,
                 target,
-                bindings: &[],
+                samplers: &[],
+                buffers: &[],
                 push_constants: &[],
                 vertices: 0,
                 scissor: None,
@@ -1332,10 +1337,17 @@ mod draw {
             }
         }
 
-        /// Sets the bindings for this draw request.
+        /// Sets the sampler bindings for this draw request.
         #[must_use]
-        pub fn with_bindings(mut self, bindings: &'a [BindingData<'a, C>]) -> Self {
-            self.bindings = bindings;
+        pub fn with_samplers(mut self, samplers: &'a [BindingSampler<'a, C>]) -> Self {
+            self.samplers = samplers;
+            self
+        }
+
+        /// Sets the buffer bindings for this draw request.
+        #[must_use]
+        pub fn with_buffers(mut self, buffers: &'a [BindingBuffer<'a, C>]) -> Self {
+            self.buffers = buffers;
             self
         }
 

@@ -89,8 +89,9 @@ pub struct Shader<'a> {
 #[derive(Debug)]
 struct ShaderData {
     program: glow::Program,
-    bindings: Vec<bindings::ProgramBinding>,
-    uniforms: Vec<uniforms::ProgramUniform>,
+    buffers: Vec<Option<bindings::ProgramBuffer>>,
+    textures: Vec<Option<bindings::ProgramTexture>>,
+    uniforms: Vec<bindings::ProgramUniform>,
 }
 
 /// An OpenGL texture object.
@@ -474,18 +475,16 @@ impl<'a> picogpu_core::Context for Context<'a> {
             thread.gl.detach_shader(*program, *vertex);
             thread.gl.detach_shader(*program, *fragment);
 
-            let bindings = bindings::ProgramBinding::prepare(&thread.gl, &thread.features, *program, shader.bindings)?;
-            let uniforms = uniforms::ProgramUniform::prepare(&thread.gl, *program, shader.uniforms)?;
-
-            if uniforms.iter().any(|x| x.end > thread.features.max_uniform_size) {
-                return Err(Error::UnsupportedFeature);
-            }
+            let buffers = bindings::ProgramBuffer::prepare(&thread.gl, &thread.features, *program, shader.buffers)?;
+            let textures = bindings::ProgramTexture::prepare(&thread.gl, &thread.features, *program, shader.samplers)?;
+            let uniforms = bindings::ProgramUniform::prepare(&thread.gl, &thread.features, *program, shader.uniforms)?;
 
             Ok(Shader {
                 context: self.clone(),
                 shader: Rc::new(ShaderData {
                     program: DropGuard::dismiss(program),
-                    bindings,
+                    buffers,
+                    textures,
                     uniforms,
                 }),
             })
@@ -1014,12 +1013,15 @@ impl<'a> picogpu_core::Context for Context<'a> {
         self.check_ownership(&draw.target.context)?;
         self.check_ownership(&draw.pipeline.context)?;
 
-        for binding in draw.bindings.iter() {
-            match binding {
-                BindingData::Buffer { buffer, .. } => self.check_ownership(&buffer.context)?,
-                BindingData::Texture { texture } => self.check_ownership(&texture.context)?,
-                BindingData::Framebuffer { framebuffer, .. } => self.check_ownership(&framebuffer.context)?,
+        for sampler in draw.samplers.iter() {
+            match sampler {
+                BindingSampler::Texture { texture } => self.check_ownership(&texture.context)?,
+                BindingSampler::Framebuffer { framebuffer, .. } => self.check_ownership(&framebuffer.context)?,
             }
+        }
+
+        for buffer in draw.buffers.iter() {
+            self.check_ownership(&buffer.buffer.context)?;
         }
 
         self.with_current(|thread| unsafe {
@@ -1063,97 +1065,105 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 }
             }
 
-            for (i, binding) in draw.pipeline.shader.bindings.iter().enumerate() {
-                match binding {
-                    bindings::ProgramBinding::Unbound => {}
-
-                    bindings::ProgramBinding::Buffer { index, size, role } => {
-                        let (buffer, offset, data_size) = match draw.bindings.get(i) {
-                            Some(BindingData::Buffer { buffer, offset, size }) => (buffer, offset, size),
-                            _ => return Err(Error::BindingMismatch(i, "not a buffer")),
-                        };
-
-                        if buffer.role != *role {
-                            return Err(Error::BindingMismatch(i, "invalid role"));
-                        }
-
-                        if *data_size < *size as u64 {
-                            return Err(Error::BindingMismatch(i, "invalid size"));
-                        }
-
-                        if offset.saturating_add(*data_size) > buffer.capacity as u64 {
-                            return Err(Error::BindingMismatch(i, "invalid offset"));
-                        }
-
-                        if !offset.is_multiple_of(thread.features.buffer_alignment(buffer.role) as u64) {
-                            return Err(Error::BindingMismatch(i, "invalid alignment"));
-                        }
-
-                        thread.gl.bind_buffer(buffer_target(*role), Some(buffer.buffer));
-                        thread.gl.bind_buffer_range(
-                            buffer_target(buffer.role),
-                            *index,
-                            Some(buffer.buffer),
-                            *offset as i32,
-                            *data_size as i32,
-                        );
-                    }
-
-                    bindings::ProgramBinding::Texture2D { index } => {
-                        let texture = match draw.bindings.get(i) {
-                            Some(BindingData::Texture { texture }) => texture.texture,
-                            Some(BindingData::Framebuffer {
-                                framebuffer,
-                                attachment,
-                            }) => {
-                                if draw.target.framebuffer == framebuffer.framebuffer {
-                                    return Err(Error::FramebufferInUse);
-                                }
-
-                                let texture = match attachment {
-                                    FramebufferAttachment::Stencil => None,
-                                    FramebufferAttachment::Depth => {
-                                        framebuffer.depth.as_ref().and_then(|depth| depth.storage.texture())
-                                    }
-                                    FramebufferAttachment::Color(index) => framebuffer
-                                        .color
-                                        .get(*index as usize)
-                                        .and_then(|color| color.storage.texture()),
-                                };
-
-                                match texture {
-                                    Some(texture) => texture,
-                                    None => return Err(Error::BindingMismatch(i, "invalid attachment")),
-                                }
-                            }
-
-                            _ => {
-                                return Err(Error::BindingMismatch(i, "not a texture"));
-                            }
-                        };
-
-                        if thread.last_texture.get(*index as usize) == Some(&Some(texture)) {
-                            continue;
-                        }
-
-                        if thread.last_texture.len() <= *index as usize {
-                            thread.last_texture.resize(*index as usize + 1, None);
-                        }
-
-                        thread.last_texture[*index as usize] = Some(texture);
-                        thread.gl.active_texture(glow::TEXTURE0 + *index);
-                        thread.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    }
-                }
-            }
-
-            for push in draw.pipeline.shader.uniforms.iter() {
-                let data = match draw.push_constants.get(push.start as usize..push.end as usize) {
+            for (index, binding) in draw.pipeline.shader.textures.iter().enumerate() {
+                let data = match draw.samplers.get(index) {
                     Some(data) => data,
-                    None => return Err(Error::PushConstantMismatch),
+                    None => return Err(Error::BindingMismatch),
                 };
 
-                (push.upload)(&thread.gl, push.location, data);
+                let Some(binding) = binding else {
+                    continue; // unbound
+                };
+
+                let texture = match data {
+                    BindingSampler::Texture { texture } => texture.texture,
+                    BindingSampler::Framebuffer {
+                        framebuffer,
+                        attachment,
+                    } => {
+                        if draw.target.framebuffer == framebuffer.framebuffer {
+                            return Err(Error::FramebufferInUse);
+                        }
+
+                        let texture = match attachment {
+                            FramebufferAttachment::Stencil => None,
+                            FramebufferAttachment::Depth => {
+                                framebuffer.depth.as_ref().and_then(|depth| depth.storage.texture())
+                            }
+                            FramebufferAttachment::Color(index) => framebuffer
+                                .color
+                                .get(*index as usize)
+                                .and_then(|color| color.storage.texture()),
+                        };
+
+                        match texture {
+                            Some(texture) => texture,
+                            None => return Err(Error::BindingMismatch),
+                        }
+                    }
+                };
+
+                if thread.last_texture.get(binding.index as usize) == Some(&Some(texture)) {
+                    continue;
+                }
+
+                if thread.last_texture.len() <= binding.index as usize {
+                    thread.last_texture.resize(binding.index as usize + 1, None);
+                }
+
+                thread.last_texture[binding.index as usize] = Some(texture);
+                thread.gl.active_texture(glow::TEXTURE0 + binding.index);
+                thread.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            }
+
+            for (index, binding) in draw.pipeline.shader.buffers.iter().enumerate() {
+                let data = match draw.buffers.get(index) {
+                    Some(data) => data,
+                    None => return Err(Error::BindingMismatch),
+                };
+
+                let Some(binding) = binding else {
+                    continue; // unbound
+                };
+
+                if data.buffer.role != binding.role {
+                    return Err(Error::BindingMismatch);
+                }
+
+                if data.size > binding.size as u64 {
+                    return Err(Error::BindingMismatch);
+                }
+
+                if data.offset.saturating_add(data.size) > data.buffer.capacity as u64 {
+                    return Err(Error::BindingMismatch);
+                }
+
+                if !data
+                    .offset
+                    .is_multiple_of(thread.features.buffer_alignment(binding.role) as u64)
+                {
+                    return Err(Error::BindingMismatch);
+                }
+
+                thread
+                    .gl
+                    .bind_buffer(buffer_target(binding.role), Some(data.buffer.buffer));
+                thread.gl.bind_buffer_range(
+                    buffer_target(binding.role),
+                    binding.index,
+                    Some(data.buffer.buffer),
+                    data.offset as i32,
+                    data.size as i32,
+                );
+            }
+
+            for uniform in draw.pipeline.shader.uniforms.iter() {
+                let data = match draw.push_constants.get(uniform.start as usize..uniform.end as usize) {
+                    Some(data) => data,
+                    None => return Err(Error::BindingMismatch),
+                };
+
+                (uniform.upload)(&thread.gl, uniform.location, data);
             }
 
             let topology = match draw.pipeline.topology {

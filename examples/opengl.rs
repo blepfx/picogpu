@@ -76,6 +76,10 @@ fn main() {
             dbg!(caps);
         }
 
+        let buffer = context
+            .create_buffer(BufferLayout::new(BufferRole::Uniform, 16).with_can_upload())
+            .unwrap();
+
         let pipeline = {
             let shader = ShaderGlsl {
                 vertex: r#"
@@ -100,6 +104,10 @@ fn main() {
                             #version 330
 
                             uniform sampler2D Texture;
+                            layout (std140) uniform Buffer
+                            {
+                                vec4 color2;
+                            };
                            
                             uniform vec4 color;
                             uniform vec2 offset;
@@ -108,11 +116,12 @@ fn main() {
 
                             void main() {
                                 vec4 tex = texture(Texture, gl_FragCoord.xy / vec2(8.0, 8.0) + offset);
-                                fragColor = tex * color;
+                                fragColor = tex * color * color2;
                             }
                         "#,
 
-                bindings: &["Texture"],
+                buffers: &["Buffer"],
+                samplers: &["Texture"],
                 uniforms: &[(0, "color"), (16, "offset")],
             };
 
@@ -153,6 +162,13 @@ fn main() {
                     let x = 0.5 + 5.0 * (frames as f32 * 0.01 + i as f32 * 0.001).cos();
                     let y = 0.5 + 5.0 * (frames as f32 * 0.01 + i as f32 * 0.001).sin();
 
+                    let mut data = [0; 16];
+                    data[0..4].copy_from_slice(&f32::to_ne_bytes(0.9));
+                    data[4..8].copy_from_slice(&f32::to_ne_bytes(10.0));
+                    data[8..12].copy_from_slice(&f32::to_ne_bytes(1.1));
+                    data[12..16].copy_from_slice(&f32::to_ne_bytes(1.2));
+                    context.upload_buffer(&buffer, 0, &data).unwrap();
+
                     let mut data = [0; 24];
                     data[0..4].copy_from_slice(&f32::to_ne_bytes(0.5));
                     data[4..8].copy_from_slice(&f32::to_ne_bytes(0.2));
@@ -171,7 +187,12 @@ fn main() {
                                     width,
                                     height,
                                 })
-                                .with_bindings(&[BindingData::Texture { texture: &texture }])
+                                .with_buffers(&[BindingBuffer {
+                                    buffer: &buffer,
+                                    offset: 0,
+                                    size: 16,
+                                }])
+                                .with_samplers(&[BindingSampler::Texture { texture: &texture }])
                                 .with_push_constants(&data),
                         )
                         .unwrap();
