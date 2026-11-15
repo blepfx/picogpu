@@ -7,16 +7,14 @@ rust-version = { workspace = true }
 [dependencies]
 picogpu-core = { workspace = true }
 picogpu-opengl = { workspace = true, optional = true }
-picogpu-vulkan = { workspace = true, optional = true }
 picogpu-metal = { workspace = true, optional = true }
 
 [dev-dependencies]
 picoview = { git = "https://github.com/blepfx/picoview.git" }
 
 [features]
-default = ["opengl", "vulkan", "metal"]
+default = ["opengl", "metal"]
 opengl = ["dep:picogpu-opengl"]
-vulkan = ["dep:picogpu-vulkan"]
 metal = ["dep:picogpu-metal"]
 
 [[example]]
@@ -30,7 +28,6 @@ members = [
     "crates/picogpu-core", 
     "crates/picogpu-metal", 
     "crates/picogpu-opengl", 
-    "crates/picogpu-vulkan",
 ]
 
 [workspace.package]
@@ -40,13 +37,11 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 glow = { version = "0.18" }
-ash = { version = "0.38" }
 objc2 = { version = "0.6.2" }
 objc2-metal = { version = "0.3.2" }
 
 picogpu-core = { path = "crates/picogpu-core" }
 picogpu-opengl = { path = "crates/picogpu-opengl" }
-picogpu-vulkan = { path = "crates/picogpu-vulkan" }
 picogpu-metal = { path = "crates/picogpu-metal" }
 
 [workspace.lints.rust]

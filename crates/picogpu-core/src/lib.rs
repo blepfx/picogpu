@@ -267,8 +267,6 @@ pub trait Context: Sized {
     /// # Errors
     /// - [`Error::InvalidResource`] if the framebuffer, pipeline, or any resources used in the
     ///   bindings do not belong to this context.
-    /// - [`Error::PushConstantMismatch`] if the size of push constants does not match the size
-    ///   declared in the pipeline.
     /// - [`Error::BindingMismatch`] if the provided bindings do not match the bindings declared
     ///   when the pipeline was created (e.g. wrong number of bindings, or wrong types of bindings).
     /// - [`Error::FramebufferInUse`] if the target framebuffer is also used as a binding resource
@@ -436,6 +434,7 @@ mod buffer {
     /// A buffer is a contiguous region of memory allocated on the GPU. It is used for storing
     /// arbitrary data that can be read by a pipeline, or written to by the CPU.
     #[derive(Debug, Clone, Copy)]
+    #[non_exhaustive]
     pub struct BufferLayout {
         /// The role of the buffer, which determines how it is expected to be used.
         pub role: BufferRole,
@@ -563,6 +562,7 @@ mod texture {
 
     /// The layout of a texture, used for creating a texture with the desired specifications.
     #[derive(Debug, Clone, Copy)]
+    #[non_exhaustive]
     pub struct TextureLayout {
         /// The width of the texture in pixels.
         pub width: u32,
@@ -675,6 +675,7 @@ mod framebuffer {
     /// The layout of a framebuffer, used for creating a framebuffer with the desired
     /// specifications.
     #[derive(Debug, Clone, Copy)]
+    #[non_exhaustive]
     pub struct FramebufferLayout<'a> {
         /// The width of the framebuffer in pixels.
         pub width: u32,
@@ -743,9 +744,6 @@ mod shader {
 
         /// GLSL ES shader format of a specified GLSL version (100, 300, etc.)
         Gles(u32),
-
-        /// SPIR-V shader format.
-        SpirV,
     }
 
     /// A backend-specific shader representation. `picogpu` does not use a common shader
@@ -755,8 +753,6 @@ mod shader {
     pub enum ShaderLayout<'a> {
         /// GLSL shader representation.
         Glsl(ShaderGlsl<'a>),
-        /// SPIR-V shader representation.
-        SpirV(ShaderSpirV<'a>),
     }
 
     /// The GLSL/GLSL ES shader representation.
@@ -784,28 +780,9 @@ mod shader {
         pub uniforms: &'a [(u32, &'a str)],
     }
 
-    /// The SPIR-V shader representation.   
-    #[derive(Debug, Clone, Copy)]
-    pub struct ShaderSpirV<'a> {
-        /// The SPIR-V module bytecode for the vertex shader
-        pub vertex_module: &'a [u32],
-        /// The entry point name for the vertex shader
-        pub vertex_entry: &'a str,
-        /// The SPIR-V module bytecode for the fragment shader
-        pub fragment_module: &'a [u32],
-        /// The entry point name for the fragment shader
-        pub fragment_entry: &'a str,
-    }
-
     impl<'a> From<ShaderGlsl<'a>> for ShaderLayout<'a> {
         fn from(value: ShaderGlsl<'a>) -> Self {
             Self::Glsl(value)
-        }
-    }
-
-    impl<'a> From<ShaderSpirV<'a>> for ShaderLayout<'a> {
-        fn from(value: ShaderSpirV<'a>) -> Self {
-            Self::SpirV(value)
         }
     }
 }
@@ -827,6 +804,7 @@ mod pipeline {
     /// - How the fragments are shaded (fragment shader)
     /// - How the output color is determined (blending)
     #[derive(Debug, Clone)]
+    #[non_exhaustive]
     pub struct PipelineLayout<'a> {
         /// The color outputs of this pipeline.
         pub color_outputs: &'a [TextureFormat],
@@ -1193,6 +1171,7 @@ mod draw {
     /// A request to the backend to clear a region of a framebuffer with the specified clear
     /// parameters.
     #[derive(Debug, Clone, Copy)]
+    #[non_exhaustive]
     pub struct ClearRequest<'a, C: Context> {
         /// The framebuffer to clear.
         pub target: &'a C::Framebuffer,
@@ -1208,6 +1187,7 @@ mod draw {
 
     /// A request to the backend to draw a batch of primitives.
     #[derive(Debug, Clone, Copy)]
+    #[non_exhaustive]
     pub struct DrawRequest<'a, C: Context> {
         /// The pipeline to use for this draw call.
         pub pipeline: &'a C::Pipeline,

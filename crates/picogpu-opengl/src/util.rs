@@ -375,7 +375,7 @@ pub mod features {
             match role {
                 BufferRole::Uniform => self.max_uniform_buffer_size,
                 BufferRole::Storage => self.max_storage_buffer_size,
-                BufferRole::Staging => u32::MAX,
+                BufferRole::Staging => i32::MAX as u32,
             }
         }
 
@@ -569,7 +569,6 @@ pub mod bindings {
                 .zip(indices)
                 .filter_map(|((offset, name), index)| unsafe {
                     let index = index?;
-
                     let info = gl.get_active_uniform(program, index)?;
                     let location = gl.get_uniform_location(program, name)?;
                     let size = match uniform_element_size_for(info.utype) {
