@@ -6,47 +6,31 @@
 //! The OpenGL target is 3.0+, but some features may require higher versions or extensions, which
 //! are checked for at runtime and will return an error if not supported by the current context.
 //!
-//! OpenGL backend is single-threaded, meaning that all resources are !Send and !Sync.
+//! OpenGL backend is single-cxed, meaning that all resources are !Send and !Sync.
 
+mod context;
+mod framebuffer;
+mod shader;
 mod surface;
-mod util;
 
+use context::{buffer_hint, buffer_target, color_format, depth_stencil_format, texture_wrap};
 use glow::HasContext;
 use picogpu_core::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fmt::Debug;
-use std::mem::{DropGuard, replace};
+use std::mem::DropGuard;
 use std::rc::Rc;
 use std::time::Duration;
-use util::*;
 
 pub use surface::{Surface, SurfaceError};
 
 /// OpenGL implementation of the `picogpu` rendering backend.
 #[derive(Clone)]
-pub struct Context<'a>(Rc<RefCell<ContextInner<'a>>>);
-
-struct ContextInner<'a> {
-    gl: glow::Context,
-    features: features::GlFeatures,
-    surface: Box<dyn Surface + 'a>,
-
-    last_pipeline: Option<glow::Program>,
-    last_viewport: Option<TextureBounds>,
-    last_scissor: Option<Option<TextureBounds>>,
-    last_framebuffer: Option<Option<glow::Framebuffer>>,
-    last_texture: Vec<Option<glow::Texture>>,
-
-    query_pool: Vec<glow::Query>,
-    query_timestamp: bool,
-    query_primitives: bool,
-    query_occlusion: bool,
-}
+pub struct Context<'a>(Rc<context::GlContext<'a>>);
 
 /// An OpenGL buffer object.
 ///
-/// See [`Context::Buffer`](crate::Context::Buffer) for more details.
-#[derive(Debug)]
+/// See [`Context::Buffer`](picogpu_core::Context::Buffer) for more details.
 pub struct Buffer<'a> {
     context: Context<'a>,
     buffer: glow::Buffer,
@@ -59,12 +43,10 @@ pub struct Buffer<'a> {
 
 /// An OpenGL pipeline object.
 ///
-/// See [`Context::Pipeline`](crate::Context::Pipeline) for more details.
-#[derive(Debug)]
+/// See [`Context::Pipeline`](picogpu_core::Context::Pipeline) for more details.
 pub struct Pipeline<'a> {
     context: Context<'a>,
-    shader: Rc<ShaderData>,
-
+    shader: Rc<shader::ShaderData>,
     vertex_array: glow::VertexArray,
 
     color_blend: BlendMode,
@@ -79,28 +61,19 @@ pub struct Pipeline<'a> {
 
 /// An OpenGL shader object.
 ///
-/// See [`Context::Shader`](crate::Context::Shader) for more details.
-#[derive(Debug)]
+/// See [`Context::Shader`](picogpu_core::Context::Shader) for more details.
 pub struct Shader<'a> {
     context: Context<'a>,
-    shader: Rc<ShaderData>,
-}
-
-#[derive(Debug)]
-struct ShaderData {
-    program: glow::Program,
-    buffers: Vec<Option<bindings::ProgramBuffer>>,
-    textures: Vec<Option<bindings::ProgramTexture>>,
-    uniforms: Vec<bindings::ProgramUniform>,
+    shader: Rc<shader::ShaderData>,
 }
 
 /// An OpenGL texture object.
 ///
-/// See [`Context::Texture`](crate::Context::Texture) for more details.
-#[derive(Debug)]
+/// See [`Context::Texture`](picogpu_core::Context::Texture) for more details.
 pub struct Texture<'a> {
     context: Context<'a>,
     texture: glow::Texture,
+    target: u32,
 
     width: u32,
     height: u32,
@@ -109,47 +82,33 @@ pub struct Texture<'a> {
 
 /// An OpenGL framebuffer object.
 ///
-/// See [`Context::Framebuffer`](crate::Context::Framebuffer) for more details.
-#[derive(Debug)]
+/// See [`Context::Framebuffer`](picogpu_core::Context::Framebuffer) for more details.
 pub struct Framebuffer<'a> {
     context: Context<'a>,
     framebuffer: Option<glow::Framebuffer>,
 
-    color: Vec<FramebufferColor>,
-    depth: Option<FramebufferDepthStencil>,
-}
-
-#[derive(Debug)]
-struct FramebufferColor {
-    storage: framebuffer::FramebufferStorage,
-    format: TextureFormat,
-}
-
-#[derive(Debug)]
-struct FramebufferDepthStencil {
-    storage: framebuffer::FramebufferStorage,
-    depth: Option<DepthFormat>,
-    stencil: Option<StencilFormat>,
+    color: Vec<framebuffer::FramebufferColor>,
+    depth: Option<framebuffer::FramebufferDepthStencil>,
 }
 
 /// An OpenGL fence object.
 ///
-/// See [`Context::Fence`](crate::Context::Fence) for more details.
-#[derive(Debug)]
+/// See [`Context::Fence`](picogpu_core::Context::Fence) for more details.
 pub struct Fence<'a> {
     context: Context<'a>,
     fence: Option<glow::Fence>,
 }
 
 /// An OpenGL query object.
-#[derive(Debug)]
+///
+/// See [`Context::Query`](picogpu_core::Context::Query) for more details.
 pub struct Query<'a> {
     context: Context<'a>,
     state: Cell<QueryState>,
     type_: QueryType,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 enum QueryState {
     Begun(glow::Query),
     Ended(glow::Query),
@@ -189,68 +148,7 @@ impl<'a> Context<'a> {
     ///   context.
     /// - [`Error::Internal`] if an internal error occurs while creating the OpenGL context.
     pub fn new(surface: impl Surface + 'a) -> Result<Self, Error> {
-        unsafe {
-            surface.make_current()?;
-
-            if !features::GlFeatures::is_context_valid(&mut |f| surface.get_proc_address(f)) {
-                return Err(Error::InvalidContext);
-            }
-
-            let gl = glow::Context::from_loader_function_cstr(|f| surface.get_proc_address(f));
-            let Some(features) = features::GlFeatures::from_context(&gl) else {
-                return Err(Error::Internal(format!("opengl version too old: {:?}", gl.version())));
-            };
-
-            Ok(Self(Rc::new(RefCell::new(ContextInner {
-                gl,
-                features,
-                surface: Box::new(surface),
-
-                last_pipeline: None,
-                last_viewport: None,
-                last_scissor: None,
-                last_framebuffer: None,
-                last_texture: Vec::new(),
-
-                query_pool: Vec::new(),
-                query_occlusion: false,
-                query_primitives: false,
-                query_timestamp: false,
-            }))))
-        }
-    }
-
-    /// Attach a debug callback to the OpenGL context that will be called whenever a debug message
-    /// is generated.
-    ///
-    /// Can only be called once.
-    pub fn attach_debug_callback(
-        &self,
-        callback: impl Fn(DebugMessage, &str) + Send + Sync + 'static,
-    ) -> Result<(), Error> {
-        self.with_current(|thread| unsafe {
-            if !thread.features.debug_callback {
-                return Err(Error::UnsupportedFeature);
-            }
-
-            thread.gl.enable(glow::DEBUG_OUTPUT);
-            thread.gl.enable(glow::DEBUG_OUTPUT_SYNCHRONOUS);
-            thread.gl.debug_message_callback(move |_, type_, _, _, message| {
-                let type_ = match type_ {
-                    glow::DEBUG_TYPE_ERROR => DebugMessage::Error,
-                    glow::DEBUG_TYPE_DEPRECATED_BEHAVIOR => DebugMessage::Deprecated,
-                    glow::DEBUG_TYPE_UNDEFINED_BEHAVIOR => DebugMessage::UndefinedBehavior,
-                    glow::DEBUG_TYPE_PORTABILITY => DebugMessage::Portability,
-                    glow::DEBUG_TYPE_PERFORMANCE => DebugMessage::Performance,
-                    glow::DEBUG_TYPE_MARKER => DebugMessage::Marker,
-                    _ => DebugMessage::Other,
-                };
-
-                callback(type_, message);
-            });
-
-            Ok(())
-        })
+        context::GlContext::new(surface, None).map(|context| Self(Rc::new(context)))
     }
 
     /// A framebuffer handle representing the screen, used for drawing to the screen and reading
@@ -262,14 +160,6 @@ impl<'a> Context<'a> {
             color: Vec::new(),
             depth: None,
         }
-    }
-
-    /// Run a closure with the OpenGL context made current, returning the result of the closure, or
-    /// an error if the context could not be made current.
-    fn with_current<R>(&self, f: impl FnOnce(&mut ContextInner) -> Result<R, Error>) -> Result<R, Error> {
-        let mut context = self.0.borrow_mut();
-        context.surface.make_current()?;
-        f(&mut context)
     }
 
     /// Check ownership of a resource, return an error if the resource does not belong to this
@@ -294,28 +184,30 @@ impl<'a> picogpu_core::Context for Context<'a> {
 
     #[inline]
     fn features(&self) -> Features {
-        let thread = self.0.borrow();
+        let features = self.0.features();
 
         Features {
-            shader_format: thread.features.glsl_version(),
-            push_constants_size: thread.features.max_uniform_size,
-            texture_size: thread.features.max_texture_size,
-            texture_bindings: thread.features.max_texture_image_units,
-            framebuffer_size: thread.features.max_framebuffer_size,
-            framebuffer_msaa: thread.features.max_framebuffer_msaa,
-            framebuffer_outputs: thread.features.max_framebuffer_outputs,
-            uniform_buffer_size: thread.features.max_uniform_buffer_size as u64,
-            storage_buffer_size: thread.features.max_storage_buffer_size as u64,
-            uniform_buffer_alignment: thread.features.uniform_buffer_offset_alignment,
-            storage_buffer_alignment: thread.features.storage_buffer_offset_alignment,
-            uniform_buffer_bindings: thread.features.max_uniform_buffer_bindings,
-            storage_buffer_bindings: thread.features.max_storage_buffer_bindings,
+            shader_format: features.glsl_version(),
+            wait_fence: features.fence_sync_objects,
+            push_constants_size: features.max_uniform_size,
+            texture_size: features.max_texture_size,
+            texture_bindings: features.max_texture_image_units,
+            framebuffer_size: features.max_framebuffer_size,
+            framebuffer_outputs: features.max_framebuffer_outputs,
+            uniform_buffer_size: features.max_uniform_buffer_size as u64,
+            storage_buffer_size: features.max_storage_buffer_size as u64,
+            uniform_buffer_alignment: features.uniform_buffer_offset_alignment,
+            storage_buffer_alignment: features.storage_buffer_offset_alignment,
+            uniform_buffer_bindings: features.max_uniform_buffer_bindings,
+            storage_buffer_bindings: features.max_storage_buffer_bindings,
         }
     }
 
     fn create_buffer(&self, layout: BufferLayout) -> Result<Self::Buffer, Error> {
-        self.with_current(|thread| unsafe {
-            if thread.features.max_buffer_size(layout.role) == 0 {
+        let cx = self.0.activate()?;
+
+        unsafe {
+            if cx.features().max_buffer_size(layout.role) == 0 {
                 return Err(Error::UnsupportedFeature);
             }
 
@@ -324,13 +216,13 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 Err(_) => return Err(Error::UnsupportedSize),
             };
 
-            if capacity > thread.features.max_buffer_size(layout.role) {
+            if capacity > cx.features().max_buffer_size(layout.role) {
                 return Err(Error::UnsupportedSize);
             }
 
-            let buffer = thread.gl.create_buffer().map_err(Error::Internal)?;
-            thread.gl.bind_buffer(buffer_target(layout.role), Some(buffer));
-            thread.gl.buffer_data_size(
+            let buffer = cx.create_buffer().map_err(Error::Internal)?;
+            cx.bind_buffer(buffer_target(layout.role), Some(buffer));
+            cx.buffer_data_size(
                 buffer_target(layout.role),
                 capacity as i32,
                 buffer_hint(layout.can_upload, layout.can_download),
@@ -344,20 +236,22 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 can_download: layout.can_download,
                 role: layout.role,
             })
-        })
+        }
     }
 
     fn create_texture(&self, layout: TextureLayout) -> Result<Self::Texture, Error> {
-        self.with_current(|thread| unsafe {
-            if layout.width.max(layout.height) > thread.features.max_texture_size {
+        let cx = self.0.activate()?;
+
+        unsafe {
+            if layout.width.max(layout.height) > cx.features().max_texture_size {
                 return Err(Error::UnsupportedSize);
             }
 
             let (format, data_type, internal_format) = color_format(layout.format);
-            let texture = thread.gl.create_texture().map_err(Error::Internal)?;
+            let texture = cx.create_texture().map_err(Error::Internal)?;
 
-            thread.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            thread.gl.tex_parameter_i32(
+            cx.set_texture(glow::TEXTURE_2D, texture, None);
+            cx.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
                 match layout.filter_min {
@@ -366,7 +260,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 },
             );
 
-            thread.gl.tex_parameter_i32(
+            cx.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MAG_FILTER,
                 match layout.filter_mag {
@@ -375,19 +269,19 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 },
             );
 
-            thread.gl.tex_parameter_i32(
+            cx.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,
                 texture_wrap(layout.wrap_x) as i32,
             );
 
-            thread.gl.tex_parameter_i32(
+            cx.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_T,
                 texture_wrap(layout.wrap_y) as i32,
             );
 
-            thread.gl.tex_parameter_f32_slice(
+            cx.tex_parameter_f32_slice(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_BORDER_COLOR,
                 match layout.wrap_border {
@@ -397,7 +291,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 },
             );
 
-            thread.gl.tex_image_2d(
+            cx.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
                 internal_format as i32,
@@ -415,40 +309,41 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 width: layout.width,
                 height: layout.height,
                 format: layout.format,
+                target: glow::TEXTURE_2D,
             })
-        })
+        }
     }
 
     unsafe fn create_shader(&self, layout: ShaderLayout<'_>) -> Result<Self::Shader, Error> {
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+
+        unsafe {
             let shader = match layout {
                 ShaderLayout::Glsl(shader) => shader,
                 _ => return Err(Error::UnsupportedFormat),
             };
 
-            let program = DropGuard::new(thread.gl.create_program().map_err(Error::Internal)?, |obj| {
-                thread.gl.delete_program(obj)
+            let program = DropGuard::new(cx.create_program().map_err(Error::Internal)?, |obj| {
+                cx.free_program(obj)
             });
 
             let [vertex, fragment] = [false, true].map(|is_fragment| {
                 let source = if is_fragment { shader.fragment } else { shader.vertex };
                 let shader = DropGuard::new(
-                    thread
-                        .gl
-                        .create_shader(if is_fragment {
-                            glow::FRAGMENT_SHADER
-                        } else {
-                            glow::VERTEX_SHADER
-                        })
-                        .map_err(Error::Internal)?,
-                    |obj| thread.gl.delete_shader(obj),
+                    cx.create_shader(if is_fragment {
+                        glow::FRAGMENT_SHADER
+                    } else {
+                        glow::VERTEX_SHADER
+                    })
+                    .map_err(Error::Internal)?,
+                    |obj| cx.delete_shader(obj),
                 );
 
-                thread.gl.shader_source(*shader, source);
-                thread.gl.compile_shader(*shader);
+                cx.shader_source(*shader, source);
+                cx.compile_shader(*shader);
 
-                if !thread.gl.get_shader_compile_status(*shader) {
-                    let log = thread.gl.get_shader_info_log(*shader);
+                if !cx.get_shader_compile_status(*shader) {
+                    let log = cx.get_shader_info_log(*shader);
                     return Err(Error::Compile(
                         if is_fragment {
                             CompileStage::Fragment
@@ -459,42 +354,41 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     ));
                 }
 
-                thread.gl.attach_shader(*program, *shader);
+                cx.attach_shader(*program, *shader);
                 Ok(shader)
             });
 
             let vertex = vertex?;
             let fragment = fragment?;
 
-            thread.gl.link_program(*program);
-            if !thread.gl.get_program_link_status(*program) {
-                let log = thread.gl.get_program_info_log(*program);
+            cx.link_program(*program);
+            if !cx.get_program_link_status(*program) {
+                let log = cx.get_program_info_log(*program);
                 return Err(Error::Compile(CompileStage::Linking, log));
             }
 
-            thread.gl.detach_shader(*program, *vertex);
-            thread.gl.detach_shader(*program, *fragment);
-
-            let buffers = bindings::ProgramBuffer::prepare(&thread.gl, &thread.features, *program, shader.buffers)?;
-            let textures = bindings::ProgramTexture::prepare(&thread.gl, &thread.features, *program, shader.samplers)?;
-            let uniforms = bindings::ProgramUniform::prepare(&thread.gl, &thread.features, *program, shader.uniforms)?;
+            cx.detach_shader(*program, *vertex);
+            cx.detach_shader(*program, *fragment);
 
             Ok(Shader {
                 context: self.clone(),
-                shader: Rc::new(ShaderData {
-                    program: DropGuard::dismiss(program),
-                    buffers,
-                    textures,
-                    uniforms,
-                }),
+                shader: Rc::new(shader::ShaderData::new(
+                    cx,
+                    DropGuard::dismiss(program),
+                    shader.buffers,
+                    shader.samplers,
+                    shader.uniforms,
+                )?),
             })
-        })
+        }
     }
 
     fn create_pipeline(&self, shader: &Self::Shader, layout: PipelineLayout) -> Result<Self::Pipeline, Error> {
-        self.with_current(|thread| unsafe {
-            let vertex_array = DropGuard::new(thread.gl.create_vertex_array().map_err(Error::Internal)?, |obj| {
-                thread.gl.delete_vertex_array(obj)
+        let cx = self.0.activate()?;
+
+        unsafe {
+            let vertex_array = DropGuard::new(cx.create_vertex_array().map_err(Error::Internal)?, |obj| {
+                cx.free_vertex_array(obj)
             });
 
             Ok(Pipeline {
@@ -510,87 +404,87 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 cull_ccw: layout.cull_ccw,
                 cull_cw: layout.cull_cw,
             })
-        })
+        }
     }
 
     fn create_framebuffer(&self, layout: FramebufferLayout) -> Result<Self::Framebuffer, Error> {
-        self.with_current(|thread| unsafe {
-            if layout.width.max(layout.height) > thread.features.max_framebuffer_size {
+        let cx = self.0.activate()?;
+
+        unsafe {
+            if layout.width.max(layout.height) > cx.features().max_framebuffer_size {
                 return Err(Error::UnsupportedSize);
             }
 
-            if layout.msaa_samples > thread.features.max_framebuffer_msaa {
+            if layout.color.len() > cx.features().max_framebuffer_outputs as usize {
                 return Err(Error::UnsupportedFormat);
             }
 
-            if layout.color.len() > thread.features.max_framebuffer_outputs as usize {
-                return Err(Error::UnsupportedFormat);
-            }
-
-            let framebuffer = DropGuard::new(thread.gl.create_framebuffer().map_err(Error::Internal)?, |obj| {
-                thread.gl.delete_framebuffer(obj)
+            let framebuffer = DropGuard::new(cx.create_framebuffer().map_err(Error::Internal)?, |obj| {
+                cx.free_framebuffer(obj)
             });
 
-            thread.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(*framebuffer));
+            cx.set_framebuffer(Some(*framebuffer));
 
             let color = layout
                 .color
                 .iter()
                 .enumerate()
                 .map(|(index, format)| {
-                    let (gl_format, data_type, internal_format) = color_format(*format);
+                    let (_, _, internal_format) = color_format(*format);
                     let storage = framebuffer::FramebufferStorage::create(
-                        &thread.gl,
+                        cx,
                         glow::COLOR_ATTACHMENT0 + index as u32,
-                        gl_format,
-                        data_type,
                         internal_format,
                         layout.width,
                         layout.height,
-                        layout.msaa_samples,
                         layout.is_color_bindable,
                     )?;
 
                     Ok(DropGuard::new(
-                        FramebufferColor {
+                        framebuffer::FramebufferColor {
                             storage,
                             format: *format,
                         },
-                        |obj| obj.storage.delete(&thread.gl),
+                        |obj| obj.storage.delete(cx),
                     ))
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
 
             let depth = if let Some((format, attachment)) = depth_stencil_format(layout.depth, layout.stencil) {
                 let storage = framebuffer::FramebufferStorage::create(
-                    &thread.gl,
+                    cx,
                     attachment,
                     format,
-                    glow::FLOAT,
-                    glow::DEPTH_COMPONENT32F,
                     layout.width,
                     layout.height,
-                    layout.msaa_samples,
                     layout.is_color_bindable,
                 )?;
 
                 Some(DropGuard::new(
-                    FramebufferDepthStencil {
+                    framebuffer::FramebufferDepthStencil {
                         storage,
                         depth: layout.depth,
                         stencil: layout.stencil,
                     },
-                    |obj| obj.storage.delete(&thread.gl),
+                    |obj| obj.storage.delete(cx),
                 ))
             } else {
                 None
             };
 
-            if layout.color.len() > 1 {
+            if !layout.color.is_empty() {
                 let draw_buffers = (0..layout.color.len() as u32)
                     .map(|i| glow::COLOR_ATTACHMENT0 + i)
                     .collect::<Vec<_>>();
-                thread.gl.draw_buffers(&draw_buffers);
+                cx.draw_buffers(&draw_buffers);
+            } else {
+                cx.draw_buffers(&[]);
+                cx.read_buffer(glow::NONE);
+            }
+
+            match cx.check_framebuffer_status(glow::FRAMEBUFFER) {
+                glow::FRAMEBUFFER_COMPLETE => {}
+                _ => return Err(Error::Internal("failed to construct a framebuffer".to_string())),
             }
 
             Ok(Framebuffer {
@@ -599,7 +493,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 color: color.into_iter().map(DropGuard::dismiss).collect(),
                 depth: depth.map(DropGuard::dismiss),
             })
-        })
+        }
     }
 
     fn copy_buffer_to_buffer(
@@ -613,13 +507,14 @@ impl<'a> picogpu_core::Context for Context<'a> {
         self.check_ownership(&dst_buffer.context)?;
         self.check_ownership(&src_buffer.context)?;
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
             let size: u32 = size.try_into().map_err(|_| Error::InvalidBounds)?;
             let offset: u32 = dst_offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let source_offset: u32 = src_offset.try_into().map_err(|_| Error::InvalidBounds)?;
 
-            if !offset.is_multiple_of(thread.features.buffer_alignment(dst_buffer.role))
-                || !source_offset.is_multiple_of(thread.features.buffer_alignment(src_buffer.role))
+            if !offset.is_multiple_of(cx.features().buffer_alignment(dst_buffer.role))
+                || !source_offset.is_multiple_of(cx.features().buffer_alignment(src_buffer.role))
             {
                 return Err(Error::InvalidBounds);
             }
@@ -636,9 +531,9 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 return Err(Error::InvalidBounds);
             }
 
-            thread.gl.bind_buffer(glow::COPY_READ_BUFFER, Some(src_buffer.buffer));
-            thread.gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(dst_buffer.buffer));
-            thread.gl.copy_buffer_sub_data(
+            cx.bind_buffer(glow::COPY_READ_BUFFER, Some(src_buffer.buffer));
+            cx.bind_buffer(glow::COPY_WRITE_BUFFER, Some(dst_buffer.buffer));
+            cx.copy_buffer_sub_data(
                 glow::COPY_READ_BUFFER,
                 glow::COPY_WRITE_BUFFER,
                 source_offset as i32,
@@ -647,7 +542,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
             );
 
             Ok(())
-        })
+        }
     }
 
     fn copy_buffer_to_texture(
@@ -660,29 +555,32 @@ impl<'a> picogpu_core::Context for Context<'a> {
         self.check_ownership(&dst_texture.context)?;
         self.check_ownership(&src_buffer.context)?;
 
-        self.with_current(|thread| unsafe {
-            let size = dst_bounds.width * dst_bounds.height * dst_texture.format.bytes_per_pixel();
-            let offset: u32 = src_offset.try_into().map_err(|_| Error::InvalidBounds)?;
-            let (format, data_type, _) = color_format(dst_texture.format);
-
+        let cx = self.0.activate()?;
+        unsafe {
             if dst_bounds.x.saturating_add(dst_bounds.width) > dst_texture.width
                 || dst_bounds.y.saturating_add(dst_bounds.height) > dst_texture.height
             {
                 return Err(Error::InvalidBounds);
             }
 
+            let size = dst_bounds
+                .width
+                .saturating_mul(dst_bounds.height)
+                .saturating_mul(dst_texture.format.bytes_per_pixel());
+
+            let offset: u32 = src_offset.try_into().map_err(|_| Error::InvalidBounds)?;
+            let (format, data_type, _) = color_format(dst_texture.format);
+
             if offset.saturating_add(size) > src_buffer.capacity
-                || !offset.is_multiple_of(thread.features.buffer_alignment(src_buffer.role))
+                || !offset.is_multiple_of(cx.features().buffer_alignment(src_buffer.role))
             {
                 return Err(Error::InvalidBounds);
             }
 
-            thread
-                .gl
-                .bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(src_buffer.buffer));
-            thread.gl.bind_texture(glow::TEXTURE_2D, Some(dst_texture.texture));
-            thread.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            thread.gl.tex_sub_image_2d(
+            cx.set_texture(glow::TEXTURE_2D, dst_texture.texture, None);
+            cx.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(src_buffer.buffer));
+            cx.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            cx.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
                 dst_bounds.x as i32,
@@ -694,10 +592,10 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 glow::PixelUnpackData::BufferOffset(offset),
             );
             // dont forget to unbind it!
-            thread.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            cx.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
 
             Ok(())
-        })
+        }
     }
 
     fn copy_framebuffer_to_buffer(
@@ -711,7 +609,10 @@ impl<'a> picogpu_core::Context for Context<'a> {
         self.check_ownership(&dst_buffer.context)?;
         self.check_ownership(&src_framebuffer.context)?;
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
+            cx.set_framebuffer(src_framebuffer.framebuffer);
+
             let (format, gltype, pixel_size) = match src_attachment {
                 FramebufferAttachment::Stencil => {
                     if src_framebuffer.depth.as_ref().is_none_or(|d| d.stencil.is_none()) {
@@ -735,32 +636,33 @@ impl<'a> picogpu_core::Context for Context<'a> {
                         .get(index as usize)
                         .ok_or(Error::InvalidOperation)?;
 
-                    thread.gl.read_buffer(glow::COLOR_ATTACHMENT0 + index as u32);
+                    cx.read_buffer(glow::COLOR_ATTACHMENT0 + index as u32);
                     let (format, gl_type, _) = color_format(color.format);
                     (format, gl_type, color.format.bytes_per_pixel())
                 }
             };
 
-            let size = src_bounds.width * src_bounds.height * pixel_size;
-            let offset: u32 = dst_offset.try_into().map_err(|_| Error::InvalidBounds)?;
-
-            if src_bounds.x.saturating_add(src_bounds.width) > thread.features.max_framebuffer_size
-                || src_bounds.y.saturating_add(src_bounds.height) > thread.features.max_framebuffer_size
+            if src_bounds.x.saturating_add(src_bounds.width) > cx.features().max_framebuffer_size
+                || src_bounds.y.saturating_add(src_bounds.height) > cx.features().max_framebuffer_size
             {
                 return Err(Error::InvalidBounds);
             }
+
+            let offset: u32 = dst_offset.try_into().map_err(|_| Error::InvalidBounds)?;
+            let size = src_bounds
+                .width
+                .saturating_mul(src_bounds.height)
+                .saturating_mul(pixel_size);
 
             if offset.saturating_add(size) > dst_buffer.capacity
-                || !offset.is_multiple_of(thread.features.buffer_alignment(dst_buffer.role))
+                || !offset.is_multiple_of(cx.features().buffer_alignment(dst_buffer.role))
             {
                 return Err(Error::InvalidBounds);
             }
 
-            thread
-                .gl
-                .bind_framebuffer(glow::READ_FRAMEBUFFER_BINDING, src_framebuffer.framebuffer);
-            thread.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(dst_buffer.buffer));
-            thread.gl.read_pixels(
+            cx.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(dst_buffer.buffer));
+            cx.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            cx.read_pixels(
                 src_bounds.x as i32,
                 src_bounds.y as i32,
                 src_bounds.width as i32,
@@ -770,21 +672,22 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 glow::PixelPackData::BufferOffset(offset),
             );
             // dont forget to unbind it!
-            thread.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            cx.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
 
             Ok(())
-        })
+        }
     }
 
     fn upload_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &[u8]) -> Result<(), Error> {
         self.check_ownership(&buffer.context)?;
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
             let offset: u32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let size: u32 = data.len().try_into().map_err(|_| Error::InvalidBounds)?;
 
             if offset.saturating_add(size) > buffer.capacity
-                || !offset.is_multiple_of(thread.features.buffer_alignment(buffer.role))
+                || !offset.is_multiple_of(cx.features().buffer_alignment(buffer.role))
             {
                 return Err(Error::InvalidBounds);
             }
@@ -793,33 +696,32 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 return Err(Error::InvalidOperation);
             }
 
-            thread.gl.bind_buffer(buffer_target(buffer.role), Some(buffer.buffer));
+            cx.bind_buffer(buffer_target(buffer.role), Some(buffer.buffer));
 
             if offset == 0 && size == buffer.capacity {
-                thread.gl.buffer_data_u8_slice(
+                cx.buffer_data_u8_slice(
                     buffer_target(buffer.role),
                     data,
                     buffer_hint(buffer.can_upload, buffer.can_download),
                 );
             } else {
-                thread
-                    .gl
-                    .buffer_sub_data_u8_slice(buffer_target(buffer.role), offset as i32, data);
+                cx.buffer_sub_data_u8_slice(buffer_target(buffer.role), offset as i32, data);
             }
 
             Ok(())
-        })
+        }
     }
 
     fn download_buffer(&self, buffer: &Self::Buffer, offset: u64, data: &mut [u8]) -> Result<(), Error> {
         self.check_ownership(&buffer.context)?;
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
             let offset: u32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let size: u32 = data.len().try_into().map_err(|_| Error::InvalidBounds)?;
 
             if offset.saturating_add(size) > buffer.capacity
-                || !offset.is_multiple_of(thread.features.buffer_alignment(buffer.role))
+                || !offset.is_multiple_of(cx.features().buffer_alignment(buffer.role))
             {
                 return Err(Error::InvalidBounds);
             }
@@ -828,165 +730,122 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 return Err(Error::InvalidOperation);
             }
 
-            thread.gl.bind_buffer(glow::COPY_READ_BUFFER, Some(buffer.buffer));
-            thread
-                .gl
-                .get_buffer_sub_data(glow::COPY_READ_BUFFER, offset as i32, data);
+            cx.bind_buffer(glow::COPY_READ_BUFFER, Some(buffer.buffer));
+            cx.get_buffer_sub_data(glow::COPY_READ_BUFFER, offset as i32, data);
 
             Ok(())
-        })
+        }
     }
 
     fn begin_query(&self, type_: QueryType) -> Result<Self::Query, Error> {
-        self.with_current(|thread| unsafe {
-            let supported = match type_ {
-                QueryType::Primitives => thread.features.query_samples_primitives,
-                QueryType::Elapsed => thread.features.query_time_elapsed,
-                QueryType::Occlusion(OcclusionTest::Samples) => thread.features.query_samples_primitives,
-                QueryType::Occlusion(OcclusionTest::Exact) => thread.features.query_occlusion,
-                QueryType::Occlusion(OcclusionTest::Conservative) => thread.features.query_occlusion_conservative,
-            };
+        let cx = self.0.activate()?;
+        let supported = match type_ {
+            QueryType::Primitives => cx.features().query_samples_primitives,
+            QueryType::Elapsed => cx.features().query_time_elapsed,
+            QueryType::Occlusion(OcclusionTest::Samples) => cx.features().query_samples_primitives,
+            QueryType::Occlusion(OcclusionTest::Exact) => cx.features().query_occlusion,
+            QueryType::Occlusion(OcclusionTest::Conservative) => cx.features().query_occlusion_conservative,
+        };
 
-            if !supported {
-                return Err(Error::UnsupportedFeature);
-            }
+        if !supported {
+            return Err(Error::UnsupportedFeature);
+        }
 
-            let active = match type_ {
-                QueryType::Primitives => replace(&mut thread.query_primitives, true),
-                QueryType::Elapsed => replace(&mut thread.query_timestamp, true),
-                QueryType::Occlusion(_) => replace(&mut thread.query_occlusion, true),
-            };
-
-            if active {
-                return Err(Error::InvalidOperation);
-            }
-
-            let query = match thread.query_pool.pop() {
-                Some(query) => query,
-                None => thread.gl.create_query().map_err(Error::Internal)?,
-            };
-
-            thread.gl.begin_query(query_target(type_), query);
-
-            Ok(Query {
-                context: self.clone(),
-                state: Cell::new(QueryState::Begun(query)),
-                type_,
-            })
+        Ok(Query {
+            context: self.clone(),
+            state: Cell::new(QueryState::Begun(cx.start_query(type_)?)),
+            type_,
         })
     }
 
     fn end_query(&self, query: &Self::Query) -> Result<(), Error> {
         self.check_ownership(&query.context)?;
 
-        self.with_current(|thread| unsafe {
-            let QueryState::Begun(gl_query) = query.state.get() else {
-                return Err(Error::InvalidOperation);
-            };
+        let QueryState::Begun(gl_query) = query.state.get() else {
+            return Err(Error::InvalidOperation);
+        };
 
-            match query.type_ {
-                QueryType::Primitives => thread.query_primitives = false,
-                QueryType::Elapsed => thread.query_timestamp = false,
-                QueryType::Occlusion(_) => thread.query_occlusion = false,
-            };
-
-            thread.gl.end_query(query_target(query.type_));
-            query.state.set(QueryState::Ended(gl_query));
-            Ok(())
-        })
+        let cx = self.0.activate()?;
+        cx.end_query(gl_query, query.type_);
+        query.state.set(QueryState::Ended(gl_query));
+        Ok(())
     }
 
     fn read_query(&self, query: &Self::Query) -> Result<Option<u64>, Error> {
         self.check_ownership(&query.context)?;
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
             match query.state.get() {
                 QueryState::Available(result) => Ok(Some(result)),
                 QueryState::Begun(_) => Err(Error::InvalidOperation),
                 QueryState::Ended(gl_query) => {
-                    let available = thread
-                        .gl
-                        .get_query_parameter_u32(gl_query, glow::QUERY_RESULT_AVAILABLE);
-
+                    let available = cx.get_query_parameter_u32(gl_query, glow::QUERY_RESULT_AVAILABLE);
                     if available == 0 {
                         return Ok(None);
                     }
 
-                    let result = if thread.features.query_u64_result {
-                        thread.gl.get_query_parameter_u64(gl_query, glow::QUERY_RESULT)
+                    let result = if cx.features().query_u64_result {
+                        cx.get_query_parameter_u64(gl_query, glow::QUERY_RESULT)
                     } else {
-                        thread.gl.get_query_parameter_u32(gl_query, glow::QUERY_RESULT) as u64
+                        cx.get_query_parameter_u32(gl_query, glow::QUERY_RESULT) as u64
                     };
 
-                    thread.query_pool.push(gl_query);
+                    cx.free_query(gl_query);
                     query.state.set(QueryState::Available(result));
                     Ok(Some(result))
                 }
             }
-        })
+        }
     }
 
     fn wait_fence(&self, fence: &Self::Fence, timeout: Duration) -> Result<bool, Error> {
         self.check_ownership(&fence.context)?;
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
             let Some(fence) = fence.fence else {
                 return Err(Error::UnsupportedFeature);
             };
 
             if timeout == Duration::ZERO {
-                let result = thread.gl.get_sync_status(fence);
+                let result = cx.get_sync_status(fence);
                 return Ok(result == glow::SIGNALED);
             }
 
-            let result = thread
-                .gl
-                .client_wait_sync(fence, 0, timeout.as_nanos().try_into().unwrap_or(i32::MAX));
-
+            // NOTE: the timeout is expected to be an i32, so if we want to wait for longer, we
+            // clamp it and spuriously wake up, which is allowed
+            let nanos = timeout.as_nanos().try_into().unwrap_or(i32::MAX);
+            let result = cx.client_wait_sync(fence, if nanos == 0 { 0 } else { glow::SYNC_FLUSH_COMMANDS_BIT }, nanos);
             if result == glow::WAIT_FAILED {
                 return Err(Error::Internal("Waiting on a fence failed".into()));
             }
 
             Ok(result != glow::TIMEOUT_EXPIRED)
-        })
+        }
     }
 
     fn clear(&self, clear: ClearRequest<Self>) -> Result<(), Error> {
         self.check_ownership(&clear.target.context)?;
 
-        self.with_current(|thread| unsafe {
-            if thread.last_framebuffer != Some(clear.target.framebuffer) {
-                thread.last_framebuffer = Some(clear.target.framebuffer);
-                thread.gl.bind_framebuffer(glow::FRAMEBUFFER, clear.target.framebuffer);
-            }
+        let cx = self.0.activate()?;
+        unsafe {
+            cx.set_framebuffer(clear.target.framebuffer);
+            cx.set_scissor(clear.scissor);
+            cx.set_depth(true, CompareFn::Always);
+            cx.set_blend(BlendMode::OVERWRITE);
+            cx.set_stencil(StencilFace::default(), StencilFace::default());
 
             if let Some(color) = clear.color {
-                thread.gl.clear_color(color[0], color[1], color[2], color[3]);
+                cx.clear_color(color[0], color[1], color[2], color[3]);
             }
 
             if let Some(depth) = clear.depth {
-                thread.gl.clear_depth_f32(depth);
+                cx.clear_depth_f32(depth);
             }
 
             if let Some(stencil) = clear.stencil {
-                thread.gl.clear_stencil(stencil as i32);
-            }
-
-            if thread.last_scissor != Some(clear.scissor) {
-                thread.last_scissor = Some(clear.scissor);
-
-                match clear.scissor {
-                    None => thread.gl.disable(glow::SCISSOR_TEST),
-                    Some(scissor) => {
-                        thread.gl.enable(glow::SCISSOR_TEST);
-                        thread.gl.scissor(
-                            scissor.x as i32,
-                            scissor.y as i32,
-                            scissor.width as i32,
-                            scissor.height as i32,
-                        );
-                    }
-                }
+                cx.clear_stencil(stencil as i32);
             }
 
             let mut mask = 0;
@@ -1003,10 +862,10 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 mask |= glow::STENCIL_BUFFER_BIT;
             }
 
-            thread.gl.clear(mask);
+            cx.clear(mask);
 
             Ok(())
-        })
+        }
     }
 
     fn draw(&self, draw: DrawRequest<Self>) -> Result<(), Error> {
@@ -1024,46 +883,21 @@ impl<'a> picogpu_core::Context for Context<'a> {
             self.check_ownership(&buffer.buffer.context)?;
         }
 
-        self.with_current(|thread| unsafe {
+        let cx = self.0.activate()?;
+        unsafe {
             if draw.vertices == 0 {
                 return Ok(());
             }
 
-            if thread.last_framebuffer != Some(draw.target.framebuffer) {
-                thread.last_framebuffer = Some(draw.target.framebuffer);
-                thread.gl.bind_framebuffer(glow::FRAMEBUFFER, draw.target.framebuffer);
-            }
-
-            if thread.last_pipeline != Some(draw.pipeline.shader.program) {
-                thread.last_pipeline = Some(draw.pipeline.shader.program);
-                util::apply_pipeline(&thread.gl, draw.pipeline);
-            }
-
-            if thread.last_viewport != Some(draw.viewport) {
-                thread.last_viewport = Some(draw.viewport);
-                thread.gl.viewport(
-                    draw.viewport.x as i32,
-                    draw.viewport.y as i32,
-                    draw.viewport.width as i32,
-                    draw.viewport.height as i32,
-                );
-            }
-
-            if thread.last_scissor != Some(draw.scissor) {
-                thread.last_scissor = Some(draw.scissor);
-                match draw.scissor {
-                    None => thread.gl.disable(glow::SCISSOR_TEST),
-                    Some(scissor) => {
-                        thread.gl.enable(glow::SCISSOR_TEST);
-                        thread.gl.scissor(
-                            scissor.x as i32,
-                            scissor.y as i32,
-                            scissor.width as i32,
-                            scissor.height as i32,
-                        );
-                    }
-                }
-            }
+            cx.set_framebuffer(draw.target.framebuffer);
+            cx.set_viewport(draw.viewport);
+            cx.set_scissor(draw.scissor);
+            cx.set_program(draw.pipeline.shader.program);
+            cx.set_vertex_array(draw.pipeline.vertex_array);
+            cx.set_blend(draw.pipeline.color_blend);
+            cx.set_depth(draw.pipeline.depth_write, draw.pipeline.depth_test);
+            cx.set_stencil(draw.pipeline.stencil_ccw, draw.pipeline.stencil_cw);
+            cx.set_cull(draw.pipeline.cull_ccw, draw.pipeline.cull_cw);
 
             for (index, binding) in draw.pipeline.shader.textures.iter().enumerate() {
                 let data = match draw.samplers.get(index) {
@@ -1075,8 +909,8 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     continue; // unbound
                 };
 
-                let texture = match data {
-                    BindingSampler::Texture { texture } => texture.texture,
+                let (target, texture) = match data {
+                    BindingSampler::Texture { texture } => (texture.target, texture.texture),
                     BindingSampler::Framebuffer {
                         framebuffer,
                         attachment,
@@ -1088,7 +922,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                         let texture = match attachment {
                             FramebufferAttachment::Stencil => None,
                             FramebufferAttachment::Depth => {
-                                framebuffer.depth.as_ref().and_then(|depth| depth.storage.texture())
+                                framebuffer.depth.as_ref().and_then(|x| x.storage.texture())
                             }
                             FramebufferAttachment::Color(index) => framebuffer
                                 .color
@@ -1097,23 +931,17 @@ impl<'a> picogpu_core::Context for Context<'a> {
                         };
 
                         match texture {
-                            Some(texture) => texture,
+                            Some((target, texture)) => (target, texture),
                             None => return Err(Error::BindingMismatch),
                         }
                     }
                 };
 
-                if thread.last_texture.get(binding.index as usize) == Some(&Some(texture)) {
-                    continue;
+                if binding.target != target {
+                    return Err(Error::BindingMismatch);
                 }
 
-                if thread.last_texture.len() <= binding.index as usize {
-                    thread.last_texture.resize(binding.index as usize + 1, None);
-                }
-
-                thread.last_texture[binding.index as usize] = Some(texture);
-                thread.gl.active_texture(glow::TEXTURE0 + binding.index);
-                thread.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                cx.set_texture(target, texture, Some(binding.index));
             }
 
             for (index, binding) in draw.pipeline.shader.buffers.iter().enumerate() {
@@ -1130,7 +958,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     return Err(Error::BindingMismatch);
                 }
 
-                if data.size > binding.size as u64 {
+                if data.size < binding.size as u64 {
                     return Err(Error::BindingMismatch);
                 }
 
@@ -1140,15 +968,13 @@ impl<'a> picogpu_core::Context for Context<'a> {
 
                 if !data
                     .offset
-                    .is_multiple_of(thread.features.buffer_alignment(binding.role) as u64)
+                    .is_multiple_of(cx.features().buffer_alignment(binding.role) as u64)
                 {
                     return Err(Error::BindingMismatch);
                 }
 
-                thread
-                    .gl
-                    .bind_buffer(buffer_target(binding.role), Some(data.buffer.buffer));
-                thread.gl.bind_buffer_range(
+                cx.bind_buffer(buffer_target(binding.role), Some(data.buffer.buffer));
+                cx.bind_buffer_range(
                     buffer_target(binding.role),
                     binding.index,
                     Some(data.buffer.buffer),
@@ -1163,7 +989,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     None => return Err(Error::BindingMismatch),
                 };
 
-                (uniform.upload)(&thread.gl, uniform.location, data);
+                (uniform.upload)(&cx, uniform.location, data);
             }
 
             let topology = match draw.pipeline.topology {
@@ -1172,126 +998,107 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 PrimitiveTopology::TriangleFan => glow::TRIANGLE_FAN,
             };
 
-            thread.gl.draw_arrays(topology, 0, draw.vertices as i32);
+            cx.draw_arrays(topology, 0, draw.vertices as i32);
 
             Ok(())
-        })
+        }
     }
 
     fn present(&self) -> Result<Self::Fence, Error> {
-        self.with_current(|thread| {
-            let fence = thread
-                .features
-                .fence_sync_objects
-                .then(|| unsafe { thread.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok() })
-                .flatten();
+        let cx = self.0.activate()?;
+        let fence = cx
+            .features()
+            .fence_sync_objects
+            .then(|| unsafe { cx.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok() })
+            .flatten();
 
-            thread.surface.swap_buffers()?;
+        cx.swap_buffers()?;
 
-            Ok(Fence {
-                context: self.clone(),
-                fence,
-            })
+        Ok(Fence {
+            context: self.clone(),
+            fence,
         })
     }
 }
 
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| unsafe {
-            thread.gl.delete_buffer(self.buffer);
-            Ok(())
-        });
+        if let Ok(cx) = self.context.0.activate() {
+            unsafe { cx.delete_buffer(self.buffer) };
+        }
     }
 }
 
 impl Drop for Texture<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| unsafe {
-            thread.gl.delete_texture(self.texture);
-            Ok(())
-        });
+        if let Ok(cx) = self.context.0.activate() {
+            cx.free_texture(self.texture);
+        }
     }
 }
 
 impl Drop for Shader<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| unsafe {
-            if let Some(shader) = Rc::get_mut(&mut self.shader) {
-                thread.gl.delete_program(shader.program);
-            }
-
-            Ok(())
-        });
+        if let Ok(cx) = self.context.0.activate()
+            && let Some(shader) = Rc::get_mut(&mut self.shader)
+        {
+            cx.free_program(shader.program);
+        }
     }
 }
 
 impl Drop for Pipeline<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| unsafe {
+        if let Ok(cx) = self.context.0.activate() {
             if let Some(shader) = Rc::get_mut(&mut self.shader) {
-                thread.gl.delete_program(shader.program);
+                cx.free_program(shader.program);
             }
 
-            thread.gl.delete_vertex_array(self.vertex_array);
-            Ok(())
-        });
+            cx.free_vertex_array(self.vertex_array);
+        }
     }
 }
 
 impl Drop for Framebuffer<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| unsafe {
+        if let Ok(cx) = self.context.0.activate() {
             if let Some(framebuffer) = self.framebuffer {
-                thread.gl.delete_framebuffer(framebuffer);
+                cx.free_framebuffer(framebuffer);
             }
 
             if let Some(depth) = self.depth.take() {
-                depth.storage.delete(&thread.gl);
+                depth.storage.delete(cx);
             }
 
             for color in self.color.drain(..) {
-                color.storage.delete(&thread.gl);
+                color.storage.delete(cx);
             }
-
-            Ok(())
-        });
+        }
     }
 }
 
 impl Drop for Fence<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| unsafe {
-            if let Some(fence) = self.fence {
-                thread.gl.delete_sync(fence);
-            }
-
-            Ok(())
-        });
+        if let Ok(cx) = self.context.0.activate()
+            && let Some(fence) = self.fence
+        {
+            unsafe { cx.delete_sync(fence) };
+        }
     }
 }
 
 impl Drop for Query<'_> {
     fn drop(&mut self) {
-        let _ = self.context.with_current(|thread| {
-            if let QueryState::Begun(gl_query) | QueryState::Ended(gl_query) = self.state.get() {
-                thread.query_pool.push(gl_query);
-            }
-
-            Ok(())
-        });
-    }
-}
-
-impl Drop for ContextInner<'_> {
-    fn drop(&mut self) {
-        if self.surface.make_current().is_err() {
-            return; // nothing to do, the context is already lost
-        }
-
-        for query in self.query_pool.drain(..) {
-            unsafe {
-                self.gl.delete_query(query);
+        if let Ok(cx) = self.context.0.activate() {
+            match self.state.get() {
+                QueryState::Begun(gl_query) => {
+                    cx.end_query(gl_query, self.type_);
+                    cx.free_query(gl_query);
+                }
+                QueryState::Ended(gl_query) => {
+                    cx.free_query(gl_query);
+                }
+                QueryState::Available(_) => {}
             }
         }
     }
@@ -1300,5 +1107,72 @@ impl Drop for ContextInner<'_> {
 impl Debug for Context<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("opengl::Context").finish_non_exhaustive()
+    }
+}
+
+impl Debug for Buffer<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("opengl::Buffer")
+            .field("raw", &self.buffer.0.get())
+            .field("role", &self.role)
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debug for Texture<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("opengl::Texture")
+            .field("raw", &self.texture.0.get())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debug for Framebuffer<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("opengl::Framebuffer")
+            .field("raw", &self.framebuffer.map_or_default(|x| x.0.get()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debug for Shader<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("opengl::Shader")
+            .field("raw", &self.shader.program.0.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debug for Fence<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("opengl::Fence")
+            .field("raw", &self.fence.map_or_default(|x| x.0.addr()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debug for Pipeline<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("opengl::Pipeline")
+            .field("raw", &self.shader.program.0.get())
+            .field("topology", &self.topology)
+            .field("blend", &self.color_blend)
+            .field("depth_test", &self.depth_test)
+            .field("depth_write", &self.depth_write)
+            .field("stencil_cw", &self.stencil_cw)
+            .field("stencil_ccw", &self.stencil_ccw)
+            .field("cull_cw", &self.cull_cw)
+            .field("cull_ccw", &self.cull_ccw)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Debug for Query<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // TODO: make it nicer
+        f.debug_struct("opengl::Query").finish_non_exhaustive()
     }
 }

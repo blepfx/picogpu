@@ -98,8 +98,8 @@ pub trait Context: Sized {
     /// - [`Error::UnsupportedSize`] if the requested framebuffer dimensions are larger than what is
     ///   supported.
     /// - [`Error::UnsupportedFormat`] if the requested color/depth/stencil format is not supported,
-    ///   if the requested MSAA sample count is not supported, if the requested number of
-    ///   attachments is not supported, or if too many attachments were requested.
+    ///   if the requested number of attachments is not supported, or if too many attachments were
+    ///   requested.
     /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
     ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while creating the framebuffer.
@@ -296,13 +296,14 @@ pub struct Features {
     /// The shader format that is used by the backend
     pub shader_format: ShaderFormat,
 
+    /// Supports [`Context::wait_fence`].
+    pub wait_fence: bool,
+
     /// Maximum supported size of push constants, in bytes.
     pub push_constants_size: u32,
 
     /// Maximum supported width/height of a framebuffer
     pub framebuffer_size: u32,
-    /// Maximum supported MSAA sample count for framebuffers, 0 if MSAA is not supported.
-    pub framebuffer_msaa: u32,
     /// Maximum supported number of color attachments for a framebuffer.
     pub framebuffer_outputs: u32,
 
@@ -689,9 +690,6 @@ mod framebuffer {
         /// The format of the stencil attachment, if any.
         pub stencil: Option<StencilFormat>,
 
-        /// The number of samples for MSAA, 0 if MSAA is not used.
-        pub msaa_samples: u32,
-
         /// Whether the framebuffer is expected to be used as a persistent render target (i.e.
         /// contents are preserved across frames and can be drawn to multiple times).
         pub is_persistent: bool,
@@ -891,8 +889,10 @@ mod pipeline {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(align(8))]
     pub struct StencilFace {
+        /// A bitmask that determines which bits are used for writing to the stencil buffer.
+        pub write_mask: u8,
         /// A bitmask that determines which bits of the stencil buffer are used for the stencil test
-        pub mask: u8,
+        pub read_mask: u8,
         /// The reference value for the stencil test, used as a comparison value and in case
         /// [`StencilOp::Replace`] is used.
         pub reference: u8,
@@ -991,7 +991,8 @@ mod pipeline {
     impl Default for StencilFace {
         fn default() -> Self {
             Self {
-                mask: 0x0,
+                write_mask: 0x0,
+                read_mask: 0x0,
                 reference: 0,
                 compare: CompareFn::Always,
                 pass_op: StencilOp::Keep,
