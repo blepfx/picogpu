@@ -1,5 +1,6 @@
 use picogpu::opengl::{Surface, SurfaceError};
 use picogpu::*;
+use picoview::{Window, WindowHandler};
 use std::time::Duration;
 
 struct GlSurfaceAdapter<'a>(picoview::GlContext<'a>);
@@ -44,7 +45,7 @@ fn main() {
             }
 
             let buffer = context
-                .create_buffer(BufferLayout::new(BufferRole::Staging, data.len() as u64).with_can_upload())
+                .create_buffer(BufferLayout::new(data.len() as u64).with_upload())
                 .unwrap();
 
             context.upload_buffer(&buffer, 0, &data).unwrap();
@@ -57,6 +58,7 @@ fn main() {
                         width: 8,
                         height: 8,
                     },
+                    TextureFormat::RGBA8,
                     &buffer,
                     0,
                 )
@@ -70,9 +72,7 @@ fn main() {
             dbg!(caps);
         }
 
-        let buffer = context
-            .create_buffer(BufferLayout::new(BufferRole::Uniform, 16).with_can_upload())
-            .unwrap();
+        let buffer = context.create_buffer(BufferLayout::new(16).with_upload()).unwrap();
 
         let pipeline = {
             let shader = ShaderGlsl {
@@ -131,17 +131,16 @@ fn main() {
                 .unwrap()
         };
 
+        window.set_min_size((100, 100));
+        window.set_max_size((1000, 1000));
+        window.set_visible(true);
+
         let mut frames = 0;
-        let mut width = 200;
-        let mut height = 200;
-
-        Box::new(move |event| match event {
-            picoview::Event::WindowResize { size } => {
-                width = size.width;
-                height = size.height;
-            }
-
-            picoview::Event::WindowFrame => {
+        Ok(Box::new(Handler {
+            window,
+            width: 200,
+            height: 200,
+            handler: move |width, height| {
                 frames += 1;
 
                 context
@@ -195,20 +194,36 @@ fn main() {
                 let fence = context.present().unwrap();
 
                 context.wait_fence(&fence, Duration::ZERO).unwrap();
-            }
-
-            picoview::Event::WindowClose => {
-                window.close();
-            }
-            _ => {}
-        })
+            },
+        }))
     })
-    .with_resizable((0, 0), (1000, 1000))
     .with_opengl(picoview::GlConfig {
         version: picoview::GlVersion::Core(3, 3),
-        msaa_count: 4,
+        msaa: 4,
         ..Default::default()
     })
     .open_blocking()
     .unwrap();
+}
+
+struct Handler<'a, F> {
+    window: Window<'a>,
+    width: u32,
+    height: u32,
+    handler: F,
+}
+
+impl<'a, F: FnMut(u32, u32)> WindowHandler for Handler<'a, F> {
+    fn close_requested(&mut self) {
+        self.window.close();
+    }
+
+    fn size_changed(&mut self, size: picoview::Size) {
+        self.width = size.width;
+        self.height = size.height;
+    }
+
+    fn frame(&mut self) {
+        (self.handler)(self.width, self.height)
+    }
 }

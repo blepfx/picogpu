@@ -1,20 +1,8 @@
 use crate::context::ActiveContext;
 use glow::HasContext;
-use picogpu_core::{DepthFormat, Error, StencilFormat, TextureFormat};
+use picogpu_core::Error;
 use std::mem::DropGuard;
 
-pub struct FramebufferColor {
-    pub storage: FramebufferStorage,
-    pub format: TextureFormat,
-}
-
-pub struct FramebufferDepthStencil {
-    pub storage: FramebufferStorage,
-    pub depth: Option<DepthFormat>,
-    pub stencil: Option<StencilFormat>,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub enum FramebufferStorage {
     Texture { texture: glow::Texture, target: u32 },
     Renderbuffer { renderbuffer: glow::Renderbuffer },

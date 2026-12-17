@@ -64,8 +64,6 @@ pub trait Context: Sized {
     ///
     /// # Errors
     /// - [`Error::UnsupportedSize`] if the requested buffer size is larger than what is supported.
-    ///   Note that the alignment requirement does not apply here (a backend could allocate more
-    ///   memory than requested if needed).
     /// - [`Error::InvalidContext`] if the current backend-defined context is no longer valid (e.g.
     ///   lost OpenGL context).
     /// - [`Error::Internal`] if an internal error occurs while creating the buffer.
@@ -177,6 +175,7 @@ pub trait Context: Sized {
         &self,
         dst_texture: &Self::Texture,
         dst_bounds: TextureBounds,
+        dst_format: TextureFormat,
         src_buffer: &Self::Buffer,
         src_offset: u64,
     ) -> Result<(), Error>;
@@ -197,6 +196,7 @@ pub trait Context: Sized {
         &self,
         dst_buffer: &Self::Buffer,
         dst_offset: u64,
+        dst_format: TextureFormat,
         src_framebuffer: &Self::Framebuffer,
         src_attachment: FramebufferAttachment,
         src_bounds: TextureBounds,
@@ -312,16 +312,19 @@ pub struct Features {
     /// Maximum supported number of texture/framebuffer bindings per drawcall.
     pub texture_bindings: u32,
 
-    /// Maximum supported size of a buffer with role [`BufferRole::Uniform`], in bytes.
+    /// Maximum supported size of a buffer, in bytes.
+    pub buffer_size: u64,
+
+    /// Maximum supported size of a uniform buffer binding, in bytes.
     pub uniform_buffer_size: u64,
-    /// Alignment requirement for uniform buffer offsets, in bytes.
+    /// Alignment requirement for a uniform buffer binding, in bytes.
     pub uniform_buffer_alignment: u32,
     /// Maximum supported number of uniform buffer bindings per drawcall.
     pub uniform_buffer_bindings: u32,
 
-    /// Maximum supported size of a buffer with role [`BufferRole::Storage`], in bytes.
+    /// Maximum supported size of a storage buffer binding, in bytes.
     pub storage_buffer_size: u64,
-    /// Alignment requirement for storage buffer offsets, in bytes.
+    /// Alignment requirement for a storage buffer binding, in bytes.
     pub storage_buffer_alignment: u32,
     /// Maximum supported number of storage buffer bindings per drawcall.
     pub storage_buffer_bindings: u32,
@@ -417,18 +420,6 @@ mod buffer {
     #[allow(unused)] //docs
     use crate::*;
 
-    /// The role of a buffer, which determines how it is expected to be used
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum BufferRole {
-        /// A uniform buffer
-        Uniform,
-        /// A storage buffer
-        Storage,
-        /// A staging buffer (not expected to be used directly in a draw call, but can be used as an
-        /// intermediate buffer for copying data to/from the GPU)
-        Staging,
-    }
-
     /// The layout of a buffer, used for creating a buffer with the desired specifications.
     ///
     /// ## Buffer
@@ -437,9 +428,6 @@ mod buffer {
     #[derive(Debug, Clone, Copy)]
     #[non_exhaustive]
     pub struct BufferLayout {
-        /// The role of the buffer, which determines how it is expected to be used.
-        pub role: BufferRole,
-
         /// The capacity of the buffer in bytes. Must be less than or equal to the maximum buffer
         /// size supported by the backend for the given role.
         pub capacity: u64,
@@ -463,9 +451,8 @@ mod buffer {
         /// Creates a new buffer layout with the given role and capacity, and default usage flags
         /// (not readable, not writable).
         #[must_use]
-        pub fn new(role: BufferRole, capacity: u64) -> Self {
+        pub fn new(capacity: u64) -> Self {
             Self {
-                role,
                 capacity,
                 can_download: false,
                 can_upload: false,
@@ -475,7 +462,7 @@ mod buffer {
         /// Sets the buffer to be downloadable, which means that it can be read back from the GPU
         /// with [`Context::download_buffer`].
         #[must_use]
-        pub fn with_can_download(mut self) -> Self {
+        pub fn with_download(mut self) -> Self {
             self.can_download = true;
             self
         }
@@ -483,7 +470,7 @@ mod buffer {
         /// Sets the buffer to be uploadable, which means that it can be updated from the CPU with
         /// [`Context::upload_buffer`].
         #[must_use]
-        pub fn with_can_upload(mut self) -> Self {
+        pub fn with_upload(mut self) -> Self {
             self.can_upload = true;
             self
         }
@@ -690,13 +677,71 @@ mod framebuffer {
         /// The format of the stencil attachment, if any.
         pub stencil: Option<StencilFormat>,
 
-        /// Whether the framebuffer is expected to be used as a persistent render target (i.e.
-        /// contents are preserved across frames and can be drawn to multiple times).
-        pub is_persistent: bool,
+        /// Whether it is safe to discard the contents of the framebuffer after rendering.
+        pub is_transient: bool,
         /// Whether any color attachment is expected to be used as a texture that is sampled from.
         pub is_color_bindable: bool,
         /// Whether the depth attachment is expected to be used as a texture that is sampled from.
         pub is_depth_bindable: bool,
+    }
+
+    impl<'a> FramebufferLayout<'a> {
+        /// Creates a new framebuffer layout with the specified width and height.
+        #[must_use]
+        pub fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                color: &[],
+                depth: None,
+                stencil: None,
+                is_transient: false,
+                is_color_bindable: false,
+                is_depth_bindable: false,
+            }
+        }
+
+        /// Sets the color attachment formats for the framebuffer layout.
+        #[must_use]
+        pub fn with_color(mut self, color: &'a [TextureFormat]) -> Self {
+            self.color = color;
+            self
+        }
+
+        /// Sets the depth attachment format for the framebuffer layout.
+        #[must_use]
+        pub fn with_depth(mut self, depth: DepthFormat) -> Self {
+            self.depth = Some(depth);
+            self
+        }
+
+        /// Sets the stencil attachment format for the framebuffer layout.
+        #[must_use]
+        pub fn with_stencil(mut self, stencil: StencilFormat) -> Self {
+            self.stencil = Some(stencil);
+            self
+        }
+
+        /// Make the framebuffer layout transient.
+        #[must_use]
+        pub fn with_transient(mut self) -> Self {
+            self.is_transient = true;
+            self
+        }
+
+        /// Make the framebuffer layout color-bindable (possible to sample from).
+        #[must_use]
+        pub fn with_color_bindable(mut self) -> Self {
+            self.is_color_bindable = true;
+            self
+        }
+
+        /// Make the framebuffer layout depth-bindable (possible to sample from).
+        #[must_use]
+        pub fn with_depth_bindable(mut self) -> Self {
+            self.is_depth_bindable = true;
+            self
+        }
     }
 
     impl DepthFormat {

@@ -242,10 +242,9 @@ dependencies = [
 
 [[package]]
 name = "picoview"
-version = "0.1.0"
-source = "git+https://github.com/blepfx/picoview.git#4124ca87175c63538c4dbe656cfee98755a7dcc9"
+version = "0.0.1"
+source = "git+https://github.com/blepfx/picoview.git?rev=9ce87026a370172a0a85efe6cc4aac876871d86c#9ce87026a370172a0a85efe6cc4aac876871d86c"
 dependencies = [
- "bitflags",
  "block2",
  "libc",
  "objc2",

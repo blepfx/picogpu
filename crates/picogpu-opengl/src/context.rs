@@ -23,13 +23,13 @@ pub struct GlFeatures {
     pub max_texture_size: u32,
     pub max_framebuffer_size: u32,
     pub max_framebuffer_outputs: u32,
-    pub max_uniform_buffer_size: u32,
-    pub max_storage_buffer_size: u32,
+    pub max_uniform_block_size: u32,
+    pub max_storage_block_size: u32,
     pub max_texture_image_units: u32,
-    pub max_uniform_buffer_bindings: u32,
-    pub max_storage_buffer_bindings: u32,
-    pub uniform_buffer_offset_alignment: u32,
-    pub storage_buffer_offset_alignment: u32,
+    pub max_uniform_block_bindings: u32,
+    pub max_storage_block_bindings: u32,
+    pub uniform_block_alignment: u32,
+    pub storage_block_alignment: u32,
 }
 
 pub struct GlContext<'a> {
@@ -96,9 +96,11 @@ impl GlFeatures {
             let fence_sync_objects = !version.is_embedded && (version.major, version.minor) >= (3, 2)
                 || version.is_embedded && (version.major, version.minor) >= (3, 0)
                 || extensions.contains("GL_ARB_sync");
-            let debug_callback = !version.is_embedded && (version.major, version.minor) >= (4, 3)
-                || extensions.contains("GL_ARB_debug_output")
-                || extensions.contains("GL_KHR_debug");
+            let debug_callback =
+                !version.is_embedded && (version.major, version.minor) >= (4, 3) || extensions.contains("GL_KHR_debug");
+            let copy_buffers = !version.is_embedded && (version.major, version.minor) >= (3, 1)
+                || version.is_embedded && (version.major, version.minor) >= (3, 0)
+                || extensions.contains("GL_ARB_copy_buffer");
 
             let query_samples_primitives = !version.is_embedded && (version.major, version.minor) >= (3, 0);
             let query_time_elapsed = !version.is_embedded && (version.major, version.minor) >= (3, 3)
@@ -115,7 +117,7 @@ impl GlFeatures {
             let max_color_attachments = gl.get_parameter_i32(glow::MAX_COLOR_ATTACHMENTS) as u32;
             let max_draw_buffers = gl.get_parameter_i32(glow::MAX_DRAW_BUFFERS) as u32;
 
-            if !baseline_support {
+            if !baseline_support || !copy_buffers {
                 return None;
             }
 
@@ -139,13 +141,13 @@ impl GlFeatures {
                 max_framebuffer_outputs: max_color_attachments.min(max_draw_buffers),
                 max_framebuffer_size: max_texture_size.min(max_renderbuffer_size),
 
-                max_uniform_buffer_size: if uniform_buffers {
+                max_uniform_block_size: if uniform_buffers {
                     gl.get_parameter_i32(glow::MAX_UNIFORM_BLOCK_SIZE) as u32
                 } else {
                     0
                 },
 
-                max_uniform_buffer_bindings: if uniform_buffers {
+                max_uniform_block_bindings: if uniform_buffers {
                     let vertex = gl.get_parameter_i32(glow::MAX_VERTEX_UNIFORM_BLOCKS) as u32;
                     let fragment = gl.get_parameter_i32(glow::MAX_FRAGMENT_UNIFORM_BLOCKS) as u32;
                     vertex.min(fragment)
@@ -153,19 +155,19 @@ impl GlFeatures {
                     0
                 },
 
-                uniform_buffer_offset_alignment: if uniform_buffers {
+                uniform_block_alignment: if uniform_buffers {
                     gl.get_parameter_i32(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT) as u32
                 } else {
                     1
                 },
 
-                max_storage_buffer_size: if storage_buffers {
+                max_storage_block_size: if storage_buffers {
                     gl.get_parameter_i32(glow::MAX_SHADER_STORAGE_BLOCK_SIZE) as u32
                 } else {
                     0
                 },
 
-                max_storage_buffer_bindings: if storage_buffers {
+                max_storage_block_bindings: if storage_buffers {
                     let vertex = gl.get_parameter_i32(glow::MAX_VERTEX_SHADER_STORAGE_BLOCKS) as u32;
                     let fragment = gl.get_parameter_i32(glow::MAX_FRAGMENT_SHADER_STORAGE_BLOCKS) as u32;
                     vertex.min(fragment)
@@ -173,7 +175,7 @@ impl GlFeatures {
                     0
                 },
 
-                storage_buffer_offset_alignment: if storage_buffers {
+                storage_block_alignment: if storage_buffers {
                     gl.get_parameter_i32(glow::SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT) as u32
                 } else {
                     1
@@ -185,24 +187,6 @@ impl GlFeatures {
                     vertex.min(fragment).saturating_mul(4)
                 },
             })
-        }
-    }
-
-    /// Maximum buffer size for the given role.
-    pub fn max_buffer_size(&self, role: BufferRole) -> u32 {
-        match role {
-            BufferRole::Uniform => self.max_uniform_buffer_size,
-            BufferRole::Storage => self.max_storage_buffer_size,
-            BufferRole::Staging => i32::MAX as u32,
-        }
-    }
-
-    /// Buffer alignment for the given role.
-    pub fn buffer_alignment(&self, role: BufferRole) -> u32 {
-        match role {
-            BufferRole::Uniform => self.uniform_buffer_offset_alignment,
-            BufferRole::Storage => self.storage_buffer_offset_alignment,
-            BufferRole::Staging => 1,
         }
     }
 
@@ -715,14 +699,6 @@ pub fn depth_stencil_format(depth: Option<DepthFormat>, stencil: Option<StencilF
         (None, Some(StencilFormat::S8)) => (glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL_ATTACHMENT),
         (None, None) => return None,
     })
-}
-
-pub fn buffer_target(role: BufferRole) -> u32 {
-    match role {
-        BufferRole::Uniform => glow::UNIFORM_BUFFER,
-        BufferRole::Storage => glow::SHADER_STORAGE_BUFFER,
-        BufferRole::Staging => glow::COPY_WRITE_BUFFER,
-    }
 }
 
 // TODO: idk this is stupid

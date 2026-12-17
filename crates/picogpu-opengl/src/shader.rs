@@ -1,8 +1,7 @@
-use std::mem::DropGuard;
-
 use crate::context::ActiveContext;
 use glow::HasContext;
-use picogpu_core::{BufferRole, Error};
+use picogpu_core::Error;
+use std::mem::DropGuard;
 
 pub struct ShaderData {
     pub program: glow::Program,
@@ -39,7 +38,7 @@ impl ShaderData {
 pub struct BindingBuffer {
     pub index: u32,
     pub size: u32,
-    pub role: BufferRole,
+    pub target: u32,
 }
 
 /// A texture binding of a shader program.
@@ -76,7 +75,7 @@ impl BindingBuffer {
                 if features.uniform_buffers
                     && let Some(binding_point) = cx.get_uniform_block_index(program, binding)
                 {
-                    if ubo_count >= features.max_uniform_buffer_bindings {
+                    if ubo_count >= features.max_uniform_block_bindings {
                         return Err(Error::UnsupportedBinding);
                     }
 
@@ -93,14 +92,14 @@ impl BindingBuffer {
                     return Ok(Some(Self {
                         index,
                         size,
-                        role: BufferRole::Uniform,
+                        target: glow::UNIFORM_BUFFER,
                     }));
                 }
 
                 if features.storage_buffers
                     && let Some(binding_point) = cx.get_shader_storage_block_index(program, binding)
                 {
-                    if ssbo_count >= features.max_storage_buffer_bindings {
+                    if ssbo_count >= features.max_storage_block_bindings {
                         return Err(Error::UnsupportedBinding);
                     }
 
@@ -118,7 +117,7 @@ impl BindingBuffer {
                     return Ok(Some(Self {
                         index,
                         size: data.first().copied().unwrap_or(0) as u32,
-                        role: BufferRole::Storage,
+                        target: glow::SHADER_STORAGE_BUFFER,
                     }));
                 }
 

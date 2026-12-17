@@ -3,21 +3,23 @@
 //! This implementation and provides a high-level API for
 //! creating and managing GPU resources, handling errors, and issuing draw calls.
 //!
-//! The OpenGL target is 3.0+, but some features may require higher versions or extensions, which
-//! are checked for at runtime and will return an error if not supported by the current context.
+//! The OpenGL target is 3.1 (Core) or GLES 3.0, but some features may require higher versions or
+//! extensions, which are checked for at runtime and will return an error if not supported by the
+//! current context.
 //!
-//! OpenGL backend is single-cxed, meaning that all resources are !Send and !Sync.
+//! OpenGL backend is single-threaded, meaning that all resources are !Send and !Sync.
 
 mod context;
 mod framebuffer;
 mod shader;
 mod surface;
 
-use context::{buffer_hint, buffer_target, color_format, depth_stencil_format, texture_wrap};
+use context::{buffer_hint, color_format, depth_stencil_format, texture_wrap};
 use glow::HasContext;
 use picogpu_core::*;
 use std::cell::Cell;
 use std::fmt::Debug;
+use std::hint::cold_path;
 use std::mem::DropGuard;
 use std::rc::Rc;
 use std::time::Duration;
@@ -35,7 +37,6 @@ pub struct Buffer<'a> {
     context: Context<'a>,
     buffer: glow::Buffer,
 
-    role: BufferRole,
     capacity: u32,
     can_upload: bool,
     can_download: bool,
@@ -77,7 +78,6 @@ pub struct Texture<'a> {
 
     width: u32,
     height: u32,
-    format: TextureFormat,
 }
 
 /// An OpenGL framebuffer object.
@@ -87,8 +87,11 @@ pub struct Framebuffer<'a> {
     context: Context<'a>,
     framebuffer: Option<glow::Framebuffer>,
 
-    color: Vec<framebuffer::FramebufferColor>,
-    depth: Option<framebuffer::FramebufferDepthStencil>,
+    color: Vec<framebuffer::FramebufferStorage>,
+    depth: Option<framebuffer::FramebufferStorage>,
+
+    has_depth: bool,
+    has_stencil: bool,
 }
 
 /// An OpenGL fence object.
@@ -159,6 +162,8 @@ impl<'a> Context<'a> {
             framebuffer: None,
             color: Vec::new(),
             depth: None,
+            has_depth: false,
+            has_stencil: false,
         }
     }
 
@@ -168,6 +173,7 @@ impl<'a> Context<'a> {
         if Rc::ptr_eq(&self.0, &resource.0) {
             Ok(())
         } else {
+            cold_path();
             Err(Error::InvalidResource)
         }
     }
@@ -194,12 +200,13 @@ impl<'a> picogpu_core::Context for Context<'a> {
             texture_bindings: features.max_texture_image_units,
             framebuffer_size: features.max_framebuffer_size,
             framebuffer_outputs: features.max_framebuffer_outputs,
-            uniform_buffer_size: features.max_uniform_buffer_size as u64,
-            storage_buffer_size: features.max_storage_buffer_size as u64,
-            uniform_buffer_alignment: features.uniform_buffer_offset_alignment,
-            storage_buffer_alignment: features.storage_buffer_offset_alignment,
-            uniform_buffer_bindings: features.max_uniform_buffer_bindings,
-            storage_buffer_bindings: features.max_storage_buffer_bindings,
+            buffer_size: i32::MAX as u64,
+            uniform_buffer_size: features.max_uniform_block_size as u64,
+            storage_buffer_size: features.max_storage_block_size as u64,
+            uniform_buffer_alignment: features.uniform_block_alignment,
+            storage_buffer_alignment: features.storage_block_alignment,
+            uniform_buffer_bindings: features.max_uniform_block_bindings,
+            storage_buffer_bindings: features.max_storage_block_bindings,
         }
     }
 
@@ -207,34 +214,25 @@ impl<'a> picogpu_core::Context for Context<'a> {
         let cx = self.0.activate()?;
 
         unsafe {
-            if cx.features().max_buffer_size(layout.role) == 0 {
-                return Err(Error::UnsupportedFeature);
-            }
-
-            let capacity: u32 = match layout.capacity.try_into() {
+            let capacity: i32 = match layout.capacity.try_into() {
                 Ok(capacity) => capacity,
                 Err(_) => return Err(Error::UnsupportedSize),
             };
 
-            if capacity > cx.features().max_buffer_size(layout.role) {
-                return Err(Error::UnsupportedSize);
-            }
-
             let buffer = cx.create_buffer().map_err(Error::Internal)?;
-            cx.bind_buffer(buffer_target(layout.role), Some(buffer));
+            cx.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
             cx.buffer_data_size(
-                buffer_target(layout.role),
-                capacity as i32,
+                glow::ARRAY_BUFFER,
+                capacity,
                 buffer_hint(layout.can_upload, layout.can_download),
             );
 
             Ok(Buffer {
                 context: self.clone(),
                 buffer,
-                capacity,
+                capacity: capacity as u32,
                 can_upload: layout.can_upload,
                 can_download: layout.can_download,
-                role: layout.role,
             })
         }
     }
@@ -308,7 +306,6 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 texture,
                 width: layout.width,
                 height: layout.height,
-                format: layout.format,
                 target: glow::TEXTURE_2D,
             })
         }
@@ -440,13 +437,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                         layout.is_color_bindable,
                     )?;
 
-                    Ok(DropGuard::new(
-                        framebuffer::FramebufferColor {
-                            storage,
-                            format: *format,
-                        },
-                        |obj| obj.storage.delete(cx),
-                    ))
+                    Ok(DropGuard::new(storage, |obj| obj.delete(cx)))
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
 
@@ -460,14 +451,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     layout.is_color_bindable,
                 )?;
 
-                Some(DropGuard::new(
-                    framebuffer::FramebufferDepthStencil {
-                        storage,
-                        depth: layout.depth,
-                        stencil: layout.stencil,
-                    },
-                    |obj| obj.storage.delete(cx),
-                ))
+                Some(DropGuard::new(storage, |obj| obj.delete(cx)))
             } else {
                 None
             };
@@ -492,6 +476,8 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 framebuffer: Some(DropGuard::dismiss(framebuffer)),
                 color: color.into_iter().map(DropGuard::dismiss).collect(),
                 depth: depth.map(DropGuard::dismiss),
+                has_depth: layout.depth.is_some(),
+                has_stencil: layout.stencil.is_some(),
             })
         }
     }
@@ -512,12 +498,6 @@ impl<'a> picogpu_core::Context for Context<'a> {
             let size: u32 = size.try_into().map_err(|_| Error::InvalidBounds)?;
             let offset: u32 = dst_offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let source_offset: u32 = src_offset.try_into().map_err(|_| Error::InvalidBounds)?;
-
-            if !offset.is_multiple_of(cx.features().buffer_alignment(dst_buffer.role))
-                || !source_offset.is_multiple_of(cx.features().buffer_alignment(src_buffer.role))
-            {
-                return Err(Error::InvalidBounds);
-            }
 
             if offset.saturating_add(size) > dst_buffer.capacity
                 || source_offset.saturating_add(size) > src_buffer.capacity
@@ -549,6 +529,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
         &self,
         dst_texture: &Self::Texture,
         dst_bounds: TextureBounds,
+        dst_format: TextureFormat,
         src_buffer: &Self::Buffer,
         src_offset: u64,
     ) -> Result<(), Error> {
@@ -566,14 +547,12 @@ impl<'a> picogpu_core::Context for Context<'a> {
             let size = dst_bounds
                 .width
                 .saturating_mul(dst_bounds.height)
-                .saturating_mul(dst_texture.format.bytes_per_pixel());
+                .saturating_mul(dst_format.bytes_per_pixel());
 
             let offset: u32 = src_offset.try_into().map_err(|_| Error::InvalidBounds)?;
-            let (format, data_type, _) = color_format(dst_texture.format);
+            let (format, data_type, _) = color_format(dst_format);
 
-            if offset.saturating_add(size) > src_buffer.capacity
-                || !offset.is_multiple_of(cx.features().buffer_alignment(src_buffer.role))
-            {
+            if offset.saturating_add(size) > src_buffer.capacity {
                 return Err(Error::InvalidBounds);
             }
 
@@ -602,6 +581,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
         &self,
         dst_buffer: &Self::Buffer,
         dst_offset: u64,
+        dst_format: TextureFormat,
         src_framebuffer: &Self::Framebuffer,
         src_attachment: FramebufferAttachment,
         src_bounds: TextureBounds,
@@ -613,32 +593,36 @@ impl<'a> picogpu_core::Context for Context<'a> {
         unsafe {
             cx.set_framebuffer(src_framebuffer.framebuffer);
 
-            let (format, gltype, pixel_size) = match src_attachment {
+            let (format, gltype, _) = color_format(dst_format);
+            let format = match src_attachment {
                 FramebufferAttachment::Stencil => {
-                    if src_framebuffer.depth.as_ref().is_none_or(|d| d.stencil.is_none()) {
+                    if src_framebuffer.has_stencil && dst_format == TextureFormat::R8 {
+                        cx.read_buffer(glow::STENCIL_ATTACHMENT);
+                    } else {
                         return Err(Error::InvalidOperation);
                     }
 
-                    (glow::STENCIL_INDEX, glow::UNSIGNED_BYTE, 1)
+                    glow::STENCIL_INDEX
                 }
-
                 FramebufferAttachment::Depth => {
-                    if src_framebuffer.depth.as_ref().is_none_or(|d| d.depth.is_none()) {
+                    if src_framebuffer.has_depth && dst_format == TextureFormat::R32F {
+                        cx.read_buffer(glow::DEPTH_ATTACHMENT);
+                    } else {
                         return Err(Error::InvalidOperation);
                     }
 
-                    (glow::DEPTH_COMPONENT, glow::FLOAT, 4)
+                    glow::DEPTH_COMPONENT
                 }
-
                 FramebufferAttachment::Color(index) => {
-                    let color = src_framebuffer
-                        .color
-                        .get(index as usize)
-                        .ok_or(Error::InvalidOperation)?;
+                    if src_framebuffer.framebuffer.is_none() && index == 0 {
+                        cx.read_buffer(glow::BACK);
+                    } else if src_framebuffer.color.get(index as usize).is_some() {
+                        cx.read_buffer(glow::COLOR_ATTACHMENT0 + index as u32);
+                    } else {
+                        return Err(Error::InvalidOperation);
+                    }
 
-                    cx.read_buffer(glow::COLOR_ATTACHMENT0 + index as u32);
-                    let (format, gl_type, _) = color_format(color.format);
-                    (format, gl_type, color.format.bytes_per_pixel())
+                    format
                 }
             };
 
@@ -652,11 +636,9 @@ impl<'a> picogpu_core::Context for Context<'a> {
             let size = src_bounds
                 .width
                 .saturating_mul(src_bounds.height)
-                .saturating_mul(pixel_size);
+                .saturating_mul(dst_format.bytes_per_pixel());
 
-            if offset.saturating_add(size) > dst_buffer.capacity
-                || !offset.is_multiple_of(cx.features().buffer_alignment(dst_buffer.role))
-            {
+            if offset.saturating_add(size) > dst_buffer.capacity {
                 return Err(Error::InvalidBounds);
             }
 
@@ -686,9 +668,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
             let offset: u32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
             let size: u32 = data.len().try_into().map_err(|_| Error::InvalidBounds)?;
 
-            if offset.saturating_add(size) > buffer.capacity
-                || !offset.is_multiple_of(cx.features().buffer_alignment(buffer.role))
-            {
+            if offset.saturating_add(size) > buffer.capacity {
                 return Err(Error::InvalidBounds);
             }
 
@@ -696,16 +676,16 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 return Err(Error::InvalidOperation);
             }
 
-            cx.bind_buffer(buffer_target(buffer.role), Some(buffer.buffer));
+            cx.bind_buffer(glow::ARRAY_BUFFER, Some(buffer.buffer));
 
             if offset == 0 && size == buffer.capacity {
                 cx.buffer_data_u8_slice(
-                    buffer_target(buffer.role),
+                    glow::ARRAY_BUFFER,
                     data,
                     buffer_hint(buffer.can_upload, buffer.can_download),
                 );
             } else {
-                cx.buffer_sub_data_u8_slice(buffer_target(buffer.role), offset as i32, data);
+                cx.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset as i32, data);
             }
 
             Ok(())
@@ -717,12 +697,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
 
         let cx = self.0.activate()?;
         unsafe {
-            let offset: u32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
-            let size: u32 = data.len().try_into().map_err(|_| Error::InvalidBounds)?;
-
-            if offset.saturating_add(size) > buffer.capacity
-                || !offset.is_multiple_of(cx.features().buffer_alignment(buffer.role))
-            {
+            if offset.saturating_add(data.len() as u64) > buffer.capacity as u64 {
                 return Err(Error::InvalidBounds);
             }
 
@@ -730,8 +705,9 @@ impl<'a> picogpu_core::Context for Context<'a> {
                 return Err(Error::InvalidOperation);
             }
 
+            let offset: i32 = offset.try_into().map_err(|_| Error::InvalidBounds)?;
             cx.bind_buffer(glow::COPY_READ_BUFFER, Some(buffer.buffer));
-            cx.get_buffer_sub_data(glow::COPY_READ_BUFFER, offset as i32, data);
+            cx.get_buffer_sub_data(glow::COPY_READ_BUFFER, offset, data);
 
             Ok(())
         }
@@ -816,7 +792,7 @@ impl<'a> picogpu_core::Context for Context<'a> {
             // NOTE: the timeout is expected to be an i32, so if we want to wait for longer, we
             // clamp it and spuriously wake up, which is allowed
             let nanos = timeout.as_nanos().try_into().unwrap_or(i32::MAX);
-            let result = cx.client_wait_sync(fence, if nanos == 0 { 0 } else { glow::SYNC_FLUSH_COMMANDS_BIT }, nanos);
+            let result = cx.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, nanos);
             if result == glow::WAIT_FAILED {
                 return Err(Error::Internal("Waiting on a fence failed".into()));
             }
@@ -921,13 +897,10 @@ impl<'a> picogpu_core::Context for Context<'a> {
 
                         let texture = match attachment {
                             FramebufferAttachment::Stencil => None,
-                            FramebufferAttachment::Depth => {
-                                framebuffer.depth.as_ref().and_then(|x| x.storage.texture())
+                            FramebufferAttachment::Depth => framebuffer.depth.as_ref().and_then(|x| x.texture()),
+                            FramebufferAttachment::Color(index) => {
+                                framebuffer.color.get(*index as usize).and_then(|color| color.texture())
                             }
-                            FramebufferAttachment::Color(index) => framebuffer
-                                .color
-                                .get(*index as usize)
-                                .and_then(|color| color.storage.texture()),
                         };
 
                         match texture {
@@ -954,10 +927,6 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     continue; // unbound
                 };
 
-                if data.buffer.role != binding.role {
-                    return Err(Error::BindingMismatch);
-                }
-
                 if data.size < binding.size as u64 {
                     return Err(Error::BindingMismatch);
                 }
@@ -966,16 +935,29 @@ impl<'a> picogpu_core::Context for Context<'a> {
                     return Err(Error::BindingMismatch);
                 }
 
-                if !data
-                    .offset
-                    .is_multiple_of(cx.features().buffer_alignment(binding.role) as u64)
-                {
-                    return Err(Error::BindingMismatch);
+                match binding.target {
+                    glow::UNIFORM_BUFFER => {
+                        let alignment = data.offset.is_multiple_of(cx.features().uniform_block_alignment as u64);
+                        let size = data.size <= cx.features().max_uniform_block_size as u64;
+
+                        if !alignment || !size {
+                            return Err(Error::BindingMismatch);
+                        }
+                    }
+                    glow::SHADER_STORAGE_BUFFER => {
+                        let alignment = data.offset.is_multiple_of(cx.features().storage_block_alignment as u64);
+                        let size = data.size <= cx.features().max_storage_block_size as u64;
+
+                        if !alignment || !size {
+                            return Err(Error::BindingMismatch);
+                        }
+                    }
+                    _ => {}
                 }
 
-                cx.bind_buffer(buffer_target(binding.role), Some(data.buffer.buffer));
+                cx.bind_buffer(binding.target, Some(data.buffer.buffer));
                 cx.bind_buffer_range(
-                    buffer_target(binding.role),
+                    binding.target,
                     binding.index,
                     Some(data.buffer.buffer),
                     data.offset as i32,
@@ -1067,11 +1049,11 @@ impl Drop for Framebuffer<'_> {
             }
 
             if let Some(depth) = self.depth.take() {
-                depth.storage.delete(cx);
+                depth.delete(cx);
             }
 
             for color in self.color.drain(..) {
-                color.storage.delete(cx);
+                color.delete(cx);
             }
         }
     }
@@ -1114,7 +1096,6 @@ impl Debug for Buffer<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("opengl::Buffer")
             .field("raw", &self.buffer.0.get())
-            .field("role", &self.role)
             .field("capacity", &self.capacity)
             .finish_non_exhaustive()
     }
